@@ -362,7 +362,7 @@ public partial class RepositoriesViewModel : ViewModelBase, IRefreshable
         JobStatus = $"Running {SelectedJob.Name}…";
         try
         {
-            await _scheduler.RunJobAsync(SelectedJob);
+            await _scheduler.RunJobAsync(SelectedJob, manual: true);
             JobStatus = "Done.";
         }
         finally

@@ -12,7 +12,8 @@ public interface IResticService
     Task<InitResult> InitRepositoryAsync(RepositoryConfig repo, CancellationToken token = default);
     Task<List<SnapshotInfo>> GetSnapshotsAsync(RepositoryConfig repo, CancellationToken token = default);
     Task<(bool Success, long BytesAdded)> BackupAsync(
-        RepositoryConfig repo, BackupJob job, IProgress<BackupProgress> progress, CancellationToken token);
+        RepositoryConfig repo, BackupJob job, IProgress<BackupProgress> progress, CancellationToken token,
+        bool interactive = true);
     Task RestoreAsync(RepositoryConfig repo, string snapshotId, string targetDir,
         List<string>? paths, CancellationToken token);
     Task CheckAsync(RepositoryConfig repo, IProgress<string> progress, CancellationToken token);
@@ -24,11 +25,13 @@ public record InitResult(bool Success, bool AlreadyExisted, string Message);
 public class ResticService : IResticService
 {
     private readonly IConfigStore _config;
+    private readonly ISshHostKeyService _sshKeys;
     private readonly JsonSerializerOptions _jsonOptions = new() { PropertyNameCaseInsensitive = true };
 
-    public ResticService(IConfigStore config)
+    public ResticService(IConfigStore config, ISshHostKeyService sshKeys)
     {
         _config = config;
+        _sshKeys = sshKeys;
     }
 
     private string ResticPath => string.IsNullOrWhiteSpace(_config.Config.Settings.ResticPath)
@@ -49,6 +52,12 @@ public class ResticService : IResticService
             psi.ArgumentList.Add(a);
         psi.Environment["RESTIC_REPOSITORY"] = repo.Location;
         psi.Environment["RESTIC_PASSWORD"] = repo.Password;
+        if (repo.Location.StartsWith("sftp:", StringComparison.OrdinalIgnoreCase) &&
+            string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("RESTIC_SFTP_COMMAND")))
+        {
+            psi.ArgumentList.Add("-o");
+            psi.ArgumentList.Add("sftp.args=-oBatchMode=yes -oStrictHostKeyChecking=accept-new");
+        }
         if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("RESTIC_CACHE_DIR")))
             psi.Environment["RESTIC_CACHE_DIR"] =
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BackupManager", "restic-cache");
@@ -76,6 +85,7 @@ public class ResticService : IResticService
 
     public async Task<bool> IsRepositoryInitializedAsync(RepositoryConfig repo, CancellationToken token = default)
     {
+        await _sshKeys.EnsureHostTrustedAsync(repo.Location, interactive: true, token);
         try
         {
             var psi = BuildStartInfo(repo, "snapshots", "--json", "--last", "1");
@@ -94,6 +104,8 @@ public class ResticService : IResticService
         if (string.IsNullOrWhiteSpace(repo.Location) || string.IsNullOrWhiteSpace(repo.Password))
             return new InitResult(false, false, "Source location and password are required.");
 
+        await _sshKeys.EnsureHostTrustedAsync(repo.Location, interactive: true, token);
+
         // Non-destructive by design: never overwrite or re-initialize an existing
         // repository. If something already exists at the remote location we leave it
         // untouched and just report that. The local copy folder is never touched here.
@@ -111,6 +123,7 @@ public class ResticService : IResticService
 
     public async Task<List<SnapshotInfo>> GetSnapshotsAsync(RepositoryConfig repo, CancellationToken token = default)
     {
+        await _sshKeys.EnsureHostTrustedAsync(repo.Location, interactive: true, token);
         var psi = BuildStartInfo(repo, "snapshots", "--json");
         using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start restic.");
         var output = await proc.StandardOutput.ReadToEndAsync(token);
@@ -124,8 +137,10 @@ public class ResticService : IResticService
     }
 
     public async Task<(bool Success, long BytesAdded)> BackupAsync(
-        RepositoryConfig repo, BackupJob job, IProgress<BackupProgress> progress, CancellationToken token)
+        RepositoryConfig repo, BackupJob job, IProgress<BackupProgress> progress, CancellationToken token,
+        bool interactive = true)
     {
+        await _sshKeys.EnsureHostTrustedAsync(repo.Location, interactive, token);
         var args = new List<string> { "backup", "--json" };
         if (string.IsNullOrWhiteSpace(repo.LocalPath) || !Directory.Exists(repo.LocalPath))
         {
@@ -221,6 +236,7 @@ public class ResticService : IResticService
     public async Task RestoreAsync(RepositoryConfig repo, string snapshotId, string targetDir,
         List<string>? paths, CancellationToken token)
     {
+        await _sshKeys.EnsureHostTrustedAsync(repo.Location, interactive: true, token);
         var args = new List<string> { "restore", snapshotId, "--target", targetDir };
         if (paths is { Count: > 0 })
         {
@@ -237,6 +253,7 @@ public class ResticService : IResticService
 
     public async Task CheckAsync(RepositoryConfig repo, IProgress<string> progress, CancellationToken token)
     {
+        await _sshKeys.EnsureHostTrustedAsync(repo.Location, interactive: true, token);
         var psi = BuildStartInfo(repo, "check");
         using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start restic.");
         _ = Task.Run(async () =>
@@ -252,6 +269,7 @@ public class ResticService : IResticService
 
     public async Task<List<string>> ListSnapshotContentsAsync(RepositoryConfig repo, string snapshotId, CancellationToken token)
     {
+        await _sshKeys.EnsureHostTrustedAsync(repo.Location, interactive: true, token);
         var psi = BuildStartInfo(repo, "ls", "--json", snapshotId);
         using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start restic.");
         var output = await proc.StandardOutput.ReadToEndAsync(token);

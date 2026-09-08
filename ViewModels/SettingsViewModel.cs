@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using Microsoft.Win32;
@@ -28,6 +29,9 @@ public partial class SettingsViewModel : ViewModelBase, IRefreshable
     private bool _startWithOs;
 
     [ObservableProperty]
+    private bool _autoAcceptNewHosts;
+
+    [ObservableProperty]
     private bool _activateDucky;
 
     [ObservableProperty]
@@ -53,6 +57,7 @@ public partial class SettingsViewModel : ViewModelBase, IRefreshable
         StartHidden = s.StartHidden;
         NotificationsEnabled = s.NotificationsEnabled;
         StartWithOs = s.StartWithOs;
+        AutoAcceptNewHosts = s.AutoAcceptNewHosts;
         ActivateDucky = s.ActivateDucky;
         DownloadFolder = s.DownloadFolder ?? "";
         _ = LoadVersionAsync();
@@ -78,6 +83,7 @@ public partial class SettingsViewModel : ViewModelBase, IRefreshable
         s.StartHidden = StartHidden;
         s.NotificationsEnabled = NotificationsEnabled;
         s.StartWithOs = StartWithOs;
+        s.AutoAcceptNewHosts = AutoAcceptNewHosts;
         s.ActivateDucky = ActivateDucky;
         s.DownloadFolder = DownloadFolder;
         _config.Save();
@@ -114,6 +120,28 @@ public partial class SettingsViewModel : ViewModelBase, IRefreshable
         });
         if (folders.Count > 0)
             DownloadFolder = folders[0].Path.LocalPath;
+    }
+
+    public string SshFolderPath =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".ssh");
+
+    [RelayCommand]
+    private void OpenSshFolder()
+    {
+        try
+        {
+            Directory.CreateDirectory(SshFolderPath);
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = SshFolderPath,
+                UseShellExecute = true
+            });
+            Status = "Opened SSH folder.";
+        }
+        catch (Exception ex)
+        {
+            Status = "Could not open SSH folder: " + ex.Message;
+        }
     }
 
     private void ApplyAutostart()

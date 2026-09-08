@@ -36,6 +36,24 @@
             <CheckBox Content="Only launch in the system tray (don't open a window on start)" IsChecked="{Binding StartHidden}" />
             <CheckBox Content="Show notifications" IsChecked="{Binding NotificationsEnabled}" />
             <CheckBox Content="Start Backup Manager when I log in" IsChecked="{Binding StartWithOs}" />
+            <StackPanel Spacing="2">
+                <CheckBox Content="Automatically trust new SSH hosts on first connection (no confirmation)"
+                          IsChecked="{Binding AutoAcceptNewHosts}" />
+                <TextBlock Text="Off by default: Backup Manager shows the host key fingerprint once before connecting to a new SSH source."
+                           FontSize="12" Margin="22,0,0,0" TextWrapping="Wrap"
+                           Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+            </StackPanel>
+
+            <StackPanel Spacing="4">
+                <TextBlock Text="SSH folder (keys and known_hosts)" FontWeight="SemiBold" />
+                <Grid ColumnDefinitions="*,Auto">
+                    <TextBox Grid.Column="0" Text="{Binding SshFolderPath}" IsReadOnly="True" />
+                    <Button Grid.Column="1" Content="Open folder…" Command="{Binding OpenSshFolderCommand}" Margin="6,0,0,0" />
+                </Grid>
+                <TextBlock Text="Drop private keys (e.g. id_ed25519) or an ssh config file here; ssh picks them up automatically for sftp sources. Host keys confirmed by Backup Manager are saved to known_hosts in this folder."
+                           FontSize="12" TextWrapping="Wrap"
+                           Foreground="{DynamicResource SystemControlForegroundBaseMediumBrush}" />
+            </StackPanel>
             <StackPanel Orientation="Horizontal" Spacing="12">
                 <CheckBox Content="Activate Ducky" IsChecked="{Binding ActivateDucky}" />
                 <Button Content="Ducky art by CazBee ↗" Click="OnDuckyCreditClick" FontSize="12"

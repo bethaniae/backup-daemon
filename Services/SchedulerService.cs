@@ -97,7 +97,7 @@ public class SchedulerService : ISchedulerService
                 BackupProgressChanged?.Invoke(this, p);
             });
 
-            var (success, bytesAdded) = await _restic.BackupAsync(repo, job, progress, token);
+            var (success, bytesAdded) = await _restic.BackupAsync(repo, job, progress, token, interactive: manual);
             var duration = DateTime.UtcNow - started;
             Finish(job, success, success ? "Backup completed." : "Backup failed.", duration, bytesAdded, manual, token);
         }

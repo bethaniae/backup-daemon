@@ -30,6 +30,7 @@ public class AppSettings
     public bool StartHidden { get; set; }
     public bool ActivateDucky { get; set; }
     public bool NotificationsEnabled { get; set; } = true;
+    public bool AutoAcceptNewHosts { get; set; }
     public string? DownloadFolder { get; set; }
 }
 

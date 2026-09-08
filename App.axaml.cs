@@ -3,6 +3,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Markup.Xaml;
+using Avalonia.Threading;
 using BackupManager.Services;
 using BackupManager.ViewModels;
 using BackupManager.Views;
@@ -25,6 +26,7 @@ public partial class App : Application
     {
         var services = new ServiceCollection();
         services.AddSingleton<IConfigStore, JsonConfigStore>();
+        services.AddSingleton<ISshHostKeyService, SshHostKeyService>();
         services.AddSingleton<IResticService, ResticService>();
         services.AddSingleton<INotificationService, NotificationService>();
         services.AddSingleton<ISchedulerService, SchedulerService>();
@@ -38,6 +40,9 @@ public partial class App : Application
 
         var config = Services.GetRequiredService<IConfigStore>();
         config.Load();
+
+        var sshKeys = Services.GetRequiredService<ISshHostKeyService>();
+        sshKeys.PromptHandler = ShowHostKeyPromptAsync;
 
         var main = Services.GetRequiredService<MainViewModel>();
         DataContext = main;
@@ -84,6 +89,25 @@ public partial class App : Application
         // tray-only launch (either explicitly, or via auto-start on login).
         if (!TrayAvailable || (!main.StartHidden && !config.Config.Settings.StartWithOs))
             MainWindowRef?.Show();
+    }
+
+    private static Task<bool> ShowHostKeyPromptAsync(SshHostKeyPrompt prompt)
+    {
+        if (Dispatcher.UIThread.CheckAccess())
+            return HostKeyWindow.ShowAsync(prompt);
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _ = Dispatcher.UIThread.InvokeAsync(async () =>
+        {
+            try
+            {
+                tcs.TrySetResult(await HostKeyWindow.ShowAsync(prompt));
+            }
+            catch (Exception ex)
+            {
+                tcs.TrySetException(ex);
+            }
+        });
+        return tcs.Task;
     }
 
     private void TryCreateTrayIcon(MainViewModel main)
