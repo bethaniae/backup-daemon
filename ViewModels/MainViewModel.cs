@@ -133,7 +133,7 @@ public partial class MainViewModel : ObservableObject
     {
         try
         {
-            await _restic.GetVersionAsync();
+            await _restic.GetResticVersionAsync();
             _state.ResticMissing = false;
         }
         catch

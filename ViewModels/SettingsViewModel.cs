@@ -67,7 +67,7 @@ public partial class SettingsViewModel : ViewModelBase, IRefreshable
     {
         try
         {
-            ResticVersion = await _restic.GetVersionAsync();
+            ResticVersion = await _restic.GetResticVersionAsync();
         }
         catch (Exception ex)
         {
@@ -97,7 +97,7 @@ public partial class SettingsViewModel : ViewModelBase, IRefreshable
         Status = "Checking…";
         try
         {
-            ResticVersion = await _restic.GetVersionAsync();
+            ResticVersion = await _restic.GetResticVersionAsync();
             Status = "restic works.";
         }
         catch (Exception ex)

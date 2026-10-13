@@ -2,12 +2,13 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using BackupManager.Models;
+using BackupManager.Models.Restic;
 
 namespace BackupManager.Services;
 
 public interface IResticService
 {
-    Task<string> GetVersionAsync(CancellationToken token = default);
+    Task<string> GetResticVersionAsync(CancellationToken token = default);
     Task<bool> IsRepositoryInitializedAsync(RepositoryConfig repo, CancellationToken token = default);
     Task<InitResult> InitRepositoryAsync(RepositoryConfig repo, CancellationToken token = default);
     Task<List<SnapshotInfo>> GetSnapshotsAsync(RepositoryConfig repo, CancellationToken token = default);
@@ -16,8 +17,9 @@ public interface IResticService
         bool interactive = true);
     Task RestoreAsync(RepositoryConfig repo, string snapshotId, string targetDir,
         List<string>? paths, CancellationToken token);
-    Task CheckAsync(RepositoryConfig repo, IProgress<string> progress, CancellationToken token);
+    Task IsRepositoryHealthyAsync(RepositoryConfig repo, IProgress<string> progress, CancellationToken token);
     Task<List<string>> ListSnapshotContentsAsync(RepositoryConfig repo, string snapshotId, CancellationToken token);
+    Task<bool> IsDataUncommited(RepositoryConfig repo, CancellationToken token);
 }
 
 public record InitResult(bool Success, bool AlreadyExisted, string Message);
@@ -26,12 +28,14 @@ public class ResticService : IResticService
 {
     private readonly IConfigStore _config;
     private readonly ISshHostKeyService _sshKeys;
+    private readonly ISchedulerService _scheduler;
     private readonly JsonSerializerOptions _jsonOptions = new() { PropertyNameCaseInsensitive = true };
 
-    public ResticService(IConfigStore config, ISshHostKeyService sshKeys)
+    public ResticService(IConfigStore config, ISshHostKeyService sshKeys, ISchedulerService scheduler)
     {
         _config = config;
         _sshKeys = sshKeys;
+        _scheduler = scheduler;
     }
 
     private string ResticPath => string.IsNullOrWhiteSpace(_config.Config.Settings.ResticPath)
@@ -64,7 +68,7 @@ public class ResticService : IResticService
         return psi;
     }
 
-    public async Task<string> GetVersionAsync(CancellationToken token = default)
+    public async Task<string> GetResticVersionAsync(CancellationToken token = default)
     {
         var psi = new ProcessStartInfo
         {
@@ -251,7 +255,7 @@ public class ResticService : IResticService
             throw new InvalidOperationException(err.Trim());
     }
 
-    public async Task CheckAsync(RepositoryConfig repo, IProgress<string> progress, CancellationToken token)
+    public async Task IsRepositoryHealthyAsync(RepositoryConfig repo, IProgress<string> progress, CancellationToken token)
     {
         await _sshKeys.EnsureHostTrustedAsync(repo.Location, interactive: true, token);
         var psi = BuildStartInfo(repo, "check");
@@ -305,5 +309,30 @@ public class ResticService : IResticService
             }
         }
         return result;
+    }
+
+    public async Task<bool> IsDataUncommited(RepositoryConfig repo, CancellationToken token)
+    {
+        await _sshKeys.EnsureHostTrustedAsync(repo.Location, interactive: true, token);
+
+        var psi = BuildStartInfo(repo, "backup", repo.LocalPath, "--dry-run", "--json");
+        using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start restic.");
+        var output = await proc.StandardOutput.ReadToEndAsync(token);
+        var err = await proc.StandardError.ReadToEndAsync(token);
+        await proc.WaitForExitAsync(token);
+        if (proc.ExitCode != 0)
+            throw new InvalidOperationException(err.Trim());
+
+        string? line;
+        var result = new List<string>();
+        using var reader = new StringReader(output);
+        while((line = reader.ReadLine()) is not null) {
+            try {
+                var data = JsonSerializer.Deserialize<CommitCheckStatus>(line);
+            } finally {
+
+            }
+        }
+
     }
 }

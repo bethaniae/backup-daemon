@@ -5,6 +5,8 @@ using BackupManager.Services;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 
+using BackupManager.Models.Dashboard;
+
 namespace BackupManager.ViewModels;
 
 public partial class DashboardViewModel : ViewModelBase, IRefreshable
@@ -19,7 +21,7 @@ public partial class DashboardViewModel : ViewModelBase, IRefreshable
     public AppState State { get; }
 
     [ObservableProperty]
-    private string _statusText = "Welcome to Backup Manager";
+    private string _statusText = DashboardState.Default;
 
     [ObservableProperty]
     private string _lastBackupText = "No backups yet";
