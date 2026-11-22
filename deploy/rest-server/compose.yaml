@@ -1,0 +1,25 @@
+name: backup-manager-rest-server
+
+services:
+  rest-server:
+    image: restic/rest-server:latest
+    restart: unless-stopped
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      # Only cloudflared on this host should reach the server.
+      - "127.0.0.1:${REST_SERVER_PORT:-8000}:8000"
+    volumes:
+      # Parent directory of the restic repositories. Each subdirectory is one
+      # repository: /srv/restic/myrepo -> https://restic.example.com/myrepo/
+      - "${RESTIC_DATA_DIR:?set RESTIC_DATA_DIR in .env}:/data"
+    environment:
+      # --append-only lets restic create backups but prevents deleting or
+      # modifying existing data. The app does not use forget/prune.
+      OPTIONS: "--append-only"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

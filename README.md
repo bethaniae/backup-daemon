@@ -1,121 +1,203 @@
 # Backup Manager
 
-A cross-platform desktop backup manager that wraps the [restic](https://restic.net/) CLI.
-It lives in your system tray, runs backups on a schedule, and shows native
-notifications when they finish — with a full GUI for managing repositories,
-snapshots, and jobs.
+A cross-platform, tray-first backup manager that wraps the
+[restic](https://restic.net/) CLI. It runs scheduled backups, shows native
+notifications, browses snapshots, and restores them — with a native desktop UI
+and no .NET runtime.
 
-**Platforms:** Windows (x64) and Linux (x64). Built with Avalonia UI on .NET 10.
+**Platforms:** Windows (x64) and Linux (x64).
+
+The application is written in Go with [MyGo](https://github.com/egoist/mygo)
+native UI. It replaces the previous C#/Avalonia app; the C# source has been
+removed, and earlier releases remain available for rollback (see
+[Migrating from the C# app](#migrating-from-the-c-app)).
 
 ## Features
 
-- **Tray-first operation** — persistent tray icon with a native menu
-  (open dashboard, sync now, pause/resume schedule, quit). Closing the window
-  returns to the tray; the tooltip shows the currently running job.
-- **Scheduled backups** — in-app scheduler that runs each enabled job once per
-  day at its configured time, with per-job excludes and tags.
-- **Manual sync** — trigger a backup immediately from the tray or dashboard.
-- **Repository management** — add restic repositories (any location restic
-  supports), initialize new ones non-destructively, and run integrity checks.
-- **Snapshot browsing & restore** — list snapshots, browse their contents, and
-  restore a snapshot to a local folder.
-- **Run history** — every run (success/failure, duration, bytes added) is
-  logged in the Logs view.
-- **Notifications** — native Windows toasts (`Microsoft.Toolkit.Uwp.Notifications`)
-  or Linux `notify-send`, with distinct messages for manual vs. scheduled and
-  success vs. failure runs.
-- **Auto-start** — optionally start with the OS (registry Run key on Windows,
-  `~/.config/autostart/*.desktop` on Linux) and launch hidden to the tray.
-- **Crash-safe startup** — unhandled exceptions are written to a crash log
-  instead of vanishing silently.
+- **Tray-first operation** — tray icon with Open Dashboard, Sync now,
+  Pause/Resume schedule, and Quit. Closing the window returns to the tray, and
+  the tooltip shows the running job.
+- **Scheduled backups** — each enabled job runs once per day at its configured
+  time, with per-job excludes and tags. The schedule survives restarts; a job
+  whose time has passed runs on the next 60-second tick.
+- **Manual sync** — run the first enabled job from the tray or dashboard, or a
+  specific job from the Sources page.
+- **Sources and jobs** — add, edit, test, initialize, and delete restic
+  repositories; configure local folders, schedules, excludes, and tags.
+- **Snapshot browsing and restore** — list snapshots, inspect their contents,
+  and restore one into a folder.
+- **Recent runs** — success/failure, duration, and bytes added in the dashboard.
+- **Notifications** — completion and failure notifications for manual and
+  scheduled runs; clicking one focuses the window.
+- **Credential-store integration** — repository and rest-server passwords go
+  into the OS keychain (Keychain, Credential Manager, Secret Service) when one
+  is available, with a plaintext `config.json` fallback and a visible warning.
+- **Existing data** — imports the previous C# app's `config.json` in place,
+  preserves repository IDs, and never modifies restic repositories.
+- **Start at login and start hidden** — using MyGo's login and single-instance
+  APIs; only one scheduler runs.
+- **Ducky** — the optional animated duck mascot, rendered from the original
+  spritesheet.
 
 ## Requirements
 
-- [.NET 10 SDK](https://dotnet.microsoft.com/download) to build.
-- The `restic` binary available on `PATH`, or a custom path set in
-  **Settings** (the app shows the detected restic version there).
+- Go **1.27.3+** to build. `GOTOOLCHAIN=auto` downloads it when needed.
+- The `restic` binary on `PATH`, or a custom path in **Settings**.
+- Linux packages: GTK 3, `libayatana-appindicator3` (tray), and `libsecret`
+  (credential store). The app falls back to the window when no tray is
+  available.
 
-## Building & running
+## Run and build
 
 ```sh
 # Run from source
-dotnet run
+go run .
 
-# Publish (Linux, self-contained)
-dotnet publish BackupManager.csproj -c Release -f net10.0 -r linux-x64 --self-contained -o ./publish
+# Unit tests and the race detector
+go test ./...
+go test -race ./...
 
-# Publish (Windows, self-contained — needed for toast notifications)
-dotnet publish BackupManager.csproj -c Release -f net10.0-windows10.0.19041.0 -r win-x64 --self-contained -o ./publish
+# Build Linux and Windows release artifacts
+go tool mygo build -platform linux/amd64,windows/amd64
 ```
 
-On Linux the app prefers the X11/Skia backend when `DISPLAY` is set; set
-`BM_BACKEND=x11` to force it. Where no tray is available (e.g. some Wayland
-compositors), the main window becomes the primary surface.
+The MyGo CLI is pinned in `go.mod` as a Go tool, so `go tool mygo` runs exactly
+the version the app uses.
 
-### Windows installer
+Release artifacts land in `build/<os>-<arch>/`:
 
-`packaging/installer.nsi` builds an NSIS installer from the publish output:
+- Linux: binary, `.desktop`, icons, `.deb`, `.rpm`, tarball with `install.sh`,
+  and `PKGBUILD`.
+- Windows: `Backup Manager.exe` and, when NSIS is available, a per-user setup
+  executable.
+
+### Development data directory
+
+Use a throwaway directory to rehearse migration without touching real data:
 
 ```sh
-makensis -DPUBLISH_DIR="$PWD/publish" packaging/installer.nsi
+go run . --data-dir /tmp/backup-manager-test
+# or
+BM_DATA_DIR=/tmp/backup-manager-test go run .
 ```
 
-## Releases
+### Integration tests
 
-Pushing a tag (`v*`) triggers the GitHub Actions workflow in
-[.github/workflows/release.yml](.github/workflows/release.yml), which builds
-self-contained binaries for `win-x64` and `linux-x64`, produces a Windows
-setup EXE and a Linux tarball, and attaches them to a GitHub release with
-auto-generated notes.
+The integration tests use the real `restic` binary and a temporary local
+repository:
 
-## Configuration & data locations
+```sh
+go test -tags=integration ./internal/restic -run TestIntegrationLocalRepository -v
+```
 
-All state lives under the platform-local app data directory:
+To test the `rest:` backend, start a rest-server and point the tests at it:
+
+```sh
+docker compose -f deploy/rest-server/compose.yaml up -d
+BM_REST_URL=http://127.0.0.1:8000 \
+  go test -tags=integration ./internal/restic -run TestIntegrationRESTRepository -v
+```
+
+## Configuration and data
+
+The Go app deliberately keeps the previous app's data paths:
+
+| OS | Directory |
+|---|---|
+| Windows | `%LOCALAPPDATA%\BackupManager` |
+| Linux | `${XDG_DATA_HOME:-~/.local/share}/BackupManager` |
 
 | File | Purpose |
 |---|---|
-| `BackupManager/config.json` | Repositories, jobs, and settings |
-| `BackupManager/crash.log` | Unhandled exceptions |
-| `BackupManager/trace.log` | Avalonia/UI trace output |
-| `BackupManager/notify.log` | Notification diagnostics (Windows) |
-| `BackupManager/restic-cache/` | restic cache directory (if not overridden) |
+| `config.json` | Repositories, jobs, settings |
+| `config.pre-go.json` | Copy of the original config from the first Go launch |
+| `app.log` | Diagnostic log |
+| `crash.log` | Panics with stack traces |
+| `restic-cache/` | restic cache directory |
 
-- **Windows:** `%LOCALAPPDATA%\BackupManager\`
-- **Linux:** `~/.local/share/BackupManager/`
+The first launch migrates plaintext passwords into the credential store when
+possible and rewrites `rest:` URLs without embedded credentials. If the store
+is unavailable, values stay in `config.json` and the Settings page says so.
+
+Repository backends are inferred from `Location`:
+
+| Prefix | Backend | Credentials |
+|---|---|---|
+| `rest:` | rest-server | `RESTIC_REST_USERNAME` / `RESTIC_REST_PASSWORD`, optional `--cacert` |
+| `sftp:` | SSH | the user's `~/.ssh`; batch mode, no in-app host-key management |
+| `s3:` | S3-compatible | environment pass-through |
+| `rclone:` | rclone | rclone config/environment |
+| a path | local | none |
+
+Passwords are never put in `argv`; they go through the process environment.
+
+## Remote backend
+
+The recommended setup is rest-server behind a Cloudflare Tunnel, which needs no
+SSH keys or host-key prompts. See
+[deploy/rest-server/README.md](deploy/rest-server/README.md).
 
 ## Architecture
 
-MVVM with `CommunityToolkit.Mvvm`, wired together with
-`Microsoft.Extensions.DependencyInjection`:
-
+```text
+backup-daemon/
+  main.go                 entry point, logging, crash log
+  mygo.json               MyGo app metadata and Linux dependencies
+  resources/              icon, tray icon, ducky spritesheet
+  internal/
+    app/                  state, lifecycle, tray, native UI views
+    config/               config.json schema, migration, data paths
+    restic/               restic subprocess wrapper and JSON streaming
+    scheduler/            60-second ticker, per-job locks, run history
+    notify/               desktop notifications
+    secrets/              OS credential store with fallback
+    version/              build/packaged version
 ```
-App.axaml.cs          DI setup, tray icon, window lifecycle, scheduler start
-Program.cs            Entry point, crash logging, backend selection
-Views/                MainWindow + Dashboard/Repositories/Snapshots/Schedule/Logs/Settings
-ViewModels/           One view-model per view, plus shared AppState
-Services/
-  ResticService       restic subprocess wrapper (--json parsing, env config)
-  SchedulerService    60s tick scheduler, one run per job per day, run queue
-  JsonConfigStore     JSON persistence for AppConfig
-  NotificationService Windows toasts / Linux notify-send
-Models/               AppConfig, BackupJob, RepositoryConfig, SnapshotInfo, BackupProgress
-```
 
-`ResticService` centralizes restic invocation and passes credentials via the
-`RESTIC_REPOSITORY` / `RESTIC_PASSWORD` environment variables (never command
-line arguments). Backups stream `--json` progress events, which drive live
-progress and error reporting.
+The UI is immediate-mode native UI: `app.App` holds the state, view functions
+build the window from it, and long work runs in goroutines that marshal updates
+through `Window.Update`. The scheduler owns exactly one in-flight run per job.
+
+### Rendering on Linux
+
+The app uses MyGo's CPU renderer on Linux by default. It keeps idle RSS around
+50 MB for this small window; MyGo's OpenGL path loads Mesa/LLVM shared libraries
+that add ~50 MB of mappings. Set `MYGO_GPU=1` to use OpenGL instead. The ducky
+animation pauses when the window is not focused.
+
+## Releases
+
+- [`.github/workflows/release.yml`](.github/workflows/release.yml) builds Linux
+  and Windows artifacts on a `v*` tag, sets the version from the tag, and
+  uploads them with checksums.
+- [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs vet, unit tests,
+  the race detector, cross-builds, Linux packaging, and restic/rest-server
+  integration tests.
+
+## Migrating from the C# app
+
+The Go app replaced the C# app, but existing installations migrate in place.
+Do not run the old C# app and the Go app at the same time: both schedulers could
+start the same job.
+
+1. Back up the app-data directory.
+2. Quit and uninstall the C# app.
+3. Install the Go app.
+4. Start it once against the real config and verify: sources and jobs are
+   present, **Test connection** succeeds, a manual backup completes, snapshots
+   list, a restore works, and the tray/notifications behave.
+5. Keep the previous C# release for rollback.
+
+Rollback: quit the Go app, reinstall the C# release, restore
+`config.pre-go.json` if necessary, and re-enter any passwords the Go app moved
+into the credential store. The restic repository itself is never changed by the
+migration.
 
 ## Security notes
 
-- Repository passwords are currently stored in plaintext in `config.json` —
-  protect that file accordingly. (OS credential stores are a planned
-  improvement; see [PLAN.md](PLAN.md).)
-- Restic itself provides at-rest encryption; the config only holds the
-  passphrase to unlock it.
-
-## Known limitations
-
-- The scheduler uses an in-app timer: jobs only run while the app is running.
-- One backup per job at a time; concurrent runs of the same job are skipped.
-- macOS is a stretch goal and not yet supported.
+- Restic provides at-rest encryption; the config holds only the passphrase used
+  to unlock it.
+- With a credential store, the passphrase leaves `config.json`. Without one,
+  `config.json` remains plaintext and is created with mode `0600`.
+- rest-server basic auth is the gate for the tunnel. Use a long random password
+  and keep `.htpasswd` backed up with the repository.

@@ -1,0 +1,206 @@
+package restic
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func TestSplitRESTCredentials(t *testing.T) {
+	tests := []struct {
+		in, clean, user, pass string
+	}{
+		{"rest:https://alice:secret@example.com/repo/", "rest:https://example.com/repo/", "alice", "secret"},
+		{"rest:https://example.com/repo/", "rest:https://example.com/repo/", "", ""},
+		{"rest:https://alice@example.com/repo/", "rest:https://example.com/repo/", "alice", ""},
+		{"rest:https://alice:p%40ss@example.com/repo/", "rest:https://example.com/repo/", "alice", "p@ss"},
+		{"sftp:user@host:/srv/repo", "sftp:user@host:/srv/repo", "", ""},
+	}
+	for _, tt := range tests {
+		clean, user, pass := SplitRESTCredentials(tt.in)
+		if clean != tt.clean || user != tt.user || pass != tt.pass {
+			t.Errorf("SplitRESTCredentials(%q) = (%q,%q,%q), want (%q,%q,%q)", tt.in, clean, user, pass, tt.clean, tt.user, tt.pass)
+		}
+	}
+}
+
+func TestBuildEnvREST(t *testing.T) {
+	repo := Repository{
+		Location: "rest:https://urluser:urlpass@example.com/repo/",
+		Password: "repo-pass", RESTUsername: "api", CACertPath: "/tmp/ca.pem",
+	}
+	env, global := BuildEnv(repo, "/cache", []string{"PATH=/bin"})
+	if got := value(env, "RESTIC_REPOSITORY"); got != "rest:https://example.com/repo/" {
+		t.Errorf("RESTIC_REPOSITORY = %q", got)
+	}
+	if got := value(env, "RESTIC_PASSWORD"); got != "repo-pass" {
+		t.Errorf("RESTIC_PASSWORD = %q", got)
+	}
+	if got := value(env, "RESTIC_REST_USERNAME"); got != "api" {
+		t.Errorf("RESTIC_REST_USERNAME = %q", got)
+	}
+	if got := value(env, "RESTIC_REST_PASSWORD"); got != "urlpass" {
+		t.Errorf("RESTIC_REST_PASSWORD = %q", got)
+	}
+	if got := value(env, "RESTIC_CACHE_DIR"); got != "/cache" {
+		t.Errorf("RESTIC_CACHE_DIR = %q", got)
+	}
+	if strings.Join(global, " ") != "--cacert /tmp/ca.pem" {
+		t.Errorf("global = %v", global)
+	}
+	for _, kv := range env {
+		if strings.Contains(kv, "urluser") || strings.Contains(kv, "urlpass") && !strings.Contains(kv, "RESTIC_REST_PASSWORD") {
+			t.Errorf("credentials leaked into env: %s", kv)
+		}
+	}
+}
+
+func TestBuildEnvKeepsUserCache(t *testing.T) {
+	env, _ := BuildEnv(Repository{Location: "/repo"}, "/default", []string{"RESTIC_CACHE_DIR=/mine"})
+	if got := value(env, "RESTIC_CACHE_DIR"); got != "/mine" {
+		t.Errorf("RESTIC_CACHE_DIR = %q, want the parent's", got)
+	}
+}
+
+func TestBuildEnvSFTP(t *testing.T) {
+	env, global := BuildEnv(Repository{Location: "sftp:user@host:/repo"}, "", []string{"PATH=/bin"})
+	if value(env, "RESTIC_REST_USERNAME") != "" {
+		t.Error("REST variables set for sftp")
+	}
+	if strings.Join(global, " ") != "-o sftp.args=-oBatchMode=yes" {
+		t.Errorf("global = %v", global)
+	}
+
+	_, global = BuildEnv(Repository{Location: "sftp:user@host:/repo"}, "", []string{"RESTIC_SFTP_COMMAND=ssh"})
+	if len(global) != 0 {
+		t.Errorf("global = %v with RESTIC_SFTP_COMMAND set", global)
+	}
+}
+
+func TestBuildEnvS3(t *testing.T) {
+	parent := []string{"AWS_ACCESS_KEY_ID=id", "AWS_SECRET_ACCESS_KEY=secret", "AWS_DEFAULT_REGION=eu-west-1"}
+	env, global := BuildEnv(Repository{Location: "s3:s3.amazonaws.com/bucket"}, "", parent)
+	if len(global) != 0 {
+		t.Errorf("global = %v", global)
+	}
+	if value(env, "AWS_ACCESS_KEY_ID") != "id" {
+		t.Error("AWS env was not passed through")
+	}
+}
+
+func value(env []string, key string) string {
+	for _, kv := range env {
+		k, v, ok := strings.Cut(kv, "=")
+		if ok && k == key {
+			return v
+		}
+	}
+	return ""
+}
+
+func fakeRestic(t *testing.T, lines string) *Service {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "restic")
+	script := "#!/bin/sh\n" + lines + "\n"
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return New(path, filepath.Join(dir, "cache"))
+}
+
+func TestBackupStreamsProgress(t *testing.T) {
+	svc := fakeRestic(t, `echo '{"message_type":"status","percent_done":0.5,"files_done":1,"total_files":2,"total_bytes":100,"bytes_done":50,"current_file":"/tmp/a"}'
+echo '{"message_type":"summary","data_added":123,"files_new":2}'`)
+	local := t.TempDir()
+	var events []Progress
+	result, err := svc.Backup(context.Background(), Repository{Location: "/repo", Password: "x"}, BackupJob{LocalPath: local}, func(p Progress) {
+		events = append(events, p)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.BytesAdded != 123 || result.FilesNew != 2 {
+		t.Errorf("result = %+v", result)
+	}
+	if len(events) != 2 || events[0].MessageType != "status" || events[1].MessageType != "summary" {
+		t.Fatalf("events = %+v", events)
+	}
+	if events[0].CurrentFile != "/tmp/a" {
+		t.Errorf("current file = %q", events[0].CurrentFile)
+	}
+}
+
+func TestBackupReportsErrorEvent(t *testing.T) {
+	svc := fakeRestic(t, `echo '{"message_type":"error","error":"disk full"}'`)
+	_, err := svc.Backup(context.Background(), Repository{Location: "/repo"}, BackupJob{LocalPath: t.TempDir()}, nil)
+	if err == nil || !strings.Contains(err.Error(), "disk full") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestBackupMissingFolder(t *testing.T) {
+	svc := fakeRestic(t, `exit 0`)
+	_, err := svc.Backup(context.Background(), Repository{Location: "/repo"}, BackupJob{LocalPath: filepath.Join(t.TempDir(), "nope")}, nil)
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+}
+
+func TestRestoreRepeatsInclude(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture")
+	}
+	svc := fakeRestic(t, `: > "$CAPTURE"`+"\n"+`for a in "$@"; do printf '%s\n' "$a" >> "$CAPTURE"; done`)
+	capture := filepath.Join(t.TempDir(), "args")
+	svc.ParentEnv = append(os.Environ(), "CAPTURE="+capture)
+	err := svc.Restore(context.Background(), Repository{Location: "/repo"}, "abc", "/target", []string{"/a", "/b c"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(capture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Split(strings.TrimSpace(string(data)), "\n")
+	want := []string{"restore", "abc", "--target", "/target", "--include", "/a", "--include", "/b c"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("args = %q, want %q", got, want)
+	}
+}
+
+func TestListContents(t *testing.T) {
+	svc := fakeRestic(t, `echo '{"path":"/a"}'
+echo '{"nodes":[{"path":"/b"},{"path":"/c"}]}'`)
+	paths, err := svc.ListContents(context.Background(), Repository{Location: "/repo"}, "snap")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"/a", "/b", "/c"}
+	if strings.Join(paths, ",") != strings.Join(want, ",") {
+		t.Fatalf("paths = %v, want %v", paths, want)
+	}
+}
+
+func TestBackendOf(t *testing.T) {
+	tests := map[string]Backend{
+		"rest:https://x/y": BackendREST,
+		"sftp:u@h:/p":      BackendSFTP,
+		"s3:bucket":        BackendS3,
+		"rclone:remote:":   BackendRclone,
+		"/srv/repo":        BackendLocal,
+		"C:\\repo":         BackendLocal,
+		"":                 BackendOther,
+	}
+	for loc, want := range tests {
+		if got := BackendOf(loc); got != want {
+			t.Errorf("BackendOf(%q) = %q, want %q", loc, got, want)
+		}
+	}
+}

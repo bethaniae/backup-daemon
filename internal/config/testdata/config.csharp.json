@@ -1,0 +1,36 @@
+{
+  "Repositories": [
+    {
+      "Id": "repo1",
+      "Name": "My Source",
+      "LocalPath": "/home/me/files",
+      "Location": "rest:https://alice:restsecret@restic.example.com/myrepo/",
+      "Password": "repopass",
+      "Notes": null
+    }
+  ],
+  "Jobs": [
+    {
+      "Id": "job1",
+      "Name": "Daily Backup",
+      "RepositoryId": "repo1",
+      "Excludes": ["*.tmp", "node_modules"],
+      "Tags": ["daily"],
+      "Enabled": true,
+      "ScheduleTime": "08:30:00",
+      "LastRunUtc": "2025-01-02T03:04:05Z",
+      "LastSuccessUtc": null
+    }
+  ],
+  "Settings": {
+    "ResticPath": "restic",
+    "StartWithOs": false,
+    "StartHidden": true,
+    "ActivateDucky": true,
+    "NotificationsEnabled": true,
+    "AutoAcceptNewHosts": false,
+    "DownloadFolder": "/home/me/Downloads"
+  },
+  "LastVersionCheckUtc": null,
+  "SomethingNew": {"ignored": true}
+}

@@ -1,12 +1,8 @@
-## .NET build output
-bin/
-obj/
-publish/
-
-## Rider / VS
-*.user
-.vs/
-*.suo
+## Go / MyGo build output
+/build/
+/.mygo/
+/backup-daemon
+/backup-manager
 
 ## OS files
 .DS_Store
@@ -15,7 +11,5 @@ Thumbs.db
 ## Logs
 *.log
 
-## Generated installer
-BackupManager-Setup.exe
-packaging/*.exe
-
+## Local deployment config
+deploy/rest-server/.env

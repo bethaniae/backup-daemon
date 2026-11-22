@@ -1,0 +1,38 @@
+{
+  "name": "Backup Manager",
+  "slug": "backup-manager",
+  "identifier": "dev.olyxz.backupmanager",
+  "version": "0.0.0-dev",
+  "icon": "resources/icon.png",
+  "out": "build",
+  "linux": {
+    "webview": false,
+    "maintainer": "Backup Manager contributors",
+    "comment": "Tray-first restic backup manager",
+    "categories": [
+      "Utility"
+    ],
+    "depends": {
+      "deb": [
+        "libayatana-appindicator3-1",
+        "libsecret-1-0"
+      ],
+      "rpm": [
+        "libayatana-appindicator-gtk3",
+        "libsecret"
+      ],
+      "arch": [
+        "libayatana-appindicator",
+        "libsecret"
+      ]
+    },
+    "formats": [
+      "deb",
+      "rpm",
+      "pkgbuild"
+    ]
+  },
+  "windows": {
+    "displayName": "Backup Manager"
+  }
+}
