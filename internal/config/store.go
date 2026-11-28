@@ -53,7 +53,6 @@ func Open(dir string, secrets SecretStore, log *slog.Logger) (*Store, error) {
 		_ = os.Chmod(paths.Config, 0o600)
 		// Load below.
 	case errors.Is(err, os.ErrNotExist):
-		s.cfg.SchemaVersion = SchemaVersion
 		if err := s.saveLocked(); err != nil {
 			return nil, err
 		}
@@ -74,17 +73,15 @@ func Open(dir string, secrets SecretStore, log *slog.Logger) (*Store, error) {
 	}
 	loaded.Normalize()
 
-	legacy := loaded.SchemaVersion < SchemaVersion
-	if legacy {
-		if _, statErr := os.Stat(paths.Backup); errors.Is(statErr, os.ErrNotExist) {
-			if writeErr := os.WriteFile(paths.Backup, data, 0o600); writeErr != nil {
-				s.warn("Could not preserve the old config at %s: %v", paths.Backup, writeErr)
-			}
+	// Preserve the config from before the Go app first touched it. The
+	// backup is written once and never overwritten.
+	if _, statErr := os.Stat(paths.Backup); errors.Is(statErr, os.ErrNotExist) {
+		if writeErr := os.WriteFile(paths.Backup, data, 0o600); writeErr != nil {
+			s.warn("Could not preserve the old config at %s: %v", paths.Backup, writeErr)
 		}
-		loaded.SchemaVersion = SchemaVersion
 	}
 
-	changed := legacy
+	changed := false
 	if migrateSecrets(&loaded, secrets, func(format string, args ...any) {
 		s.warn(format, args...)
 	}) {
@@ -116,9 +113,6 @@ func (s *Store) Update(fn func(*Config) error) error {
 		return err
 	}
 	next.Normalize()
-	if next.SchemaVersion == 0 {
-		next.SchemaVersion = SchemaVersion
-	}
 	data, err := marshal(next)
 	if err != nil {
 		return err
@@ -138,9 +132,6 @@ func (s *Store) Save() error {
 }
 
 func (s *Store) saveLocked() error {
-	if s.cfg.SchemaVersion == 0 {
-		s.cfg.SchemaVersion = SchemaVersion
-	}
 	data, err := marshal(s.cfg)
 	if err != nil {
 		return err

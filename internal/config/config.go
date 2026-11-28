@@ -54,7 +54,6 @@ type Config struct {
 	Jobs                []Job        `json:"Jobs"`
 	Settings            Settings     `json:"Settings"`
 	LastVersionCheckUTC *Timestamp   `json:"LastVersionCheckUtc"`
-	SchemaVersion       int          `json:"SchemaVersion,omitempty"`
 }
 
 // Default returns the same defaults the C# app constructed.

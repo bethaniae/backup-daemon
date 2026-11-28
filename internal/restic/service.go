@@ -323,12 +323,14 @@ func (s *Service) ListContents(ctx context.Context, repo Repository, snapshotID 
 	return paths, nil
 }
 
-// BuildEnv returns the environment and global flags for a repository.
-// Passwords never appear in argv. It is exported for tests.
-func buildCmdArgs(repo Repository, cacheDir string, parent []string) (args []string, env []string) {
+// buildCmdArgs returns the environment and global flags for a repository.
+// Passwords never appear in argv.
+func buildCmdArgs(repo Repository, cacheDir string, parent []string) (env, global []string) {
 	creds, err := ParseRESTCredentials(repo.Location)
 	if err != nil {
-		return []string{}, []string{}
+		// Not a rest: location, or one without embedded credentials: pass it
+		// through untouched.
+		creds = Credentials{RepoUrl: repo.Location}
 	}
 	env = append([]string(nil), parent...)
 	env = setEnv(env, "RESTIC_REPOSITORY", creds.RepoUrl)
@@ -337,7 +339,6 @@ func buildCmdArgs(repo Repository, cacheDir string, parent []string) (args []str
 		env = setEnv(env, "RESTIC_CACHE_DIR", cacheDir)
 	}
 
-	var global []string
 	switch BackendOf(repo.Location) {
 	case BackendREST:
 		user := repo.RESTUsername

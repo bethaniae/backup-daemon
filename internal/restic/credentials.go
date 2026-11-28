@@ -4,8 +4,6 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
-
-	"github.com/docker/docker/libcontainerd/local"
 )
 
 type Credentials struct {
@@ -14,7 +12,7 @@ type Credentials struct {
 	Password string
 }
 
-// SplitRESTCredentials removes HTTP basic-auth credentials embedded in a
+// ParseRESTCredentials removes HTTP basic-auth credentials embedded in a
 // rest: location and returns them separately. A location without
 // credentials is returned unchanged.
 //

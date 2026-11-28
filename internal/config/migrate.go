@@ -54,7 +54,11 @@ func migrateSecrets(cfg *Config, secrets SecretStore, warn func(string, ...any))
 			}
 		}
 
-		clean, user, pass := restic.SplitRESTCredentials(repo.Location)
+		creds, err := restic.ParseRESTCredentials(repo.Location)
+		if err != nil {
+			continue
+		}
+		clean, user, pass := creds.RepoUrl, creds.Username, creds.Password
 		if user == "" && pass == "" {
 			continue
 		}
@@ -112,8 +116,11 @@ func ResolveRESTPassword(repo Repository, secrets SecretStore) string {
 	if repo.RestPassword != "" {
 		return repo.RestPassword
 	}
-	_, _, pw := restic.SplitRESTCredentials(repo.Location)
-	return pw
+	creds, err := restic.ParseRESTCredentials(repo.Location)
+	if err != nil {
+		return ""
+	}
+	return creds.Password
 }
 
 // ResolveRESTUsername returns the rest-server username from the repository
@@ -122,6 +129,9 @@ func ResolveRESTUsername(repo Repository) string {
 	if repo.RestUsername != "" {
 		return repo.RestUsername
 	}
-	_, user, _ := restic.SplitRESTCredentials(repo.Location)
-	return user
+	creds, err := restic.ParseRESTCredentials(repo.Location)
+	if err != nil {
+		return ""
+	}
+	return creds.Username
 }

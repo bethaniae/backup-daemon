@@ -65,9 +65,6 @@ func TestOpenMigratesCSharpConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := store.Snapshot()
-	if cfg.SchemaVersion != SchemaVersion {
-		t.Fatalf("schema version = %d, want %d", cfg.SchemaVersion, SchemaVersion)
-	}
 	if len(cfg.Repositories) != 1 || len(cfg.Jobs) != 1 {
 		t.Fatalf("repositories=%d jobs=%d", len(cfg.Repositories), len(cfg.Jobs))
 	}

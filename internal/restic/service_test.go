@@ -9,30 +9,36 @@ import (
 	"testing"
 )
 
-func TestSplitRESTCredentials(t *testing.T) {
+func TestParseRESTCredentials(t *testing.T) {
 	tests := []struct {
-		in, clean, user, pass string
+		in   string
+		want Credentials
+		err  bool
 	}{
-		{"rest:https://alice:secret@example.com/repo/", "rest:https://example.com/repo/", "alice", "secret"},
-		{"rest:https://example.com/repo/", "rest:https://example.com/repo/", "", ""},
-		{"rest:https://alice@example.com/repo/", "rest:https://example.com/repo/", "alice", ""},
-		{"rest:https://alice:p%40ss@example.com/repo/", "rest:https://example.com/repo/", "alice", "p@ss"},
-		{"sftp:user@host:/srv/repo", "sftp:user@host:/srv/repo", "", ""},
+		{"rest:https://alice:secret@example.com/repo/", Credentials{RepoUrl: "rest:https://example.com/repo/", Username: "alice", Password: "secret"}, false},
+		{"rest:https://example.com/repo/", Credentials{}, true},
+		{"rest:https://alice@example.com/repo/", Credentials{RepoUrl: "rest:https://example.com/repo/", Username: "alice"}, false},
+		{"rest:https://alice:p%40ss@example.com/repo/", Credentials{RepoUrl: "rest:https://example.com/repo/", Username: "alice", Password: "p@ss"}, false},
+		{"sftp:user@host:/srv/repo", Credentials{}, true},
 	}
 	for _, tt := range tests {
-		clean, user, pass := SplitRESTCredentials(tt.in)
-		if clean != tt.clean || user != tt.user || pass != tt.pass {
-			t.Errorf("SplitRESTCredentials(%q) = (%q,%q,%q), want (%q,%q,%q)", tt.in, clean, user, pass, tt.clean, tt.user, tt.pass)
+		got, err := ParseRESTCredentials(tt.in)
+		if (err != nil) != tt.err {
+			t.Errorf("ParseRESTCredentials(%q) error = %v, want error %v", tt.in, err, tt.err)
+			continue
+		}
+		if got != tt.want {
+			t.Errorf("ParseRESTCredentials(%q) = %+v, want %+v", tt.in, got, tt.want)
 		}
 	}
 }
 
-func TestBuildEnvREST(t *testing.T) {
+func TestBuildCmdArgsREST(t *testing.T) {
 	repo := Repository{
 		Location: "rest:https://urluser:urlpass@example.com/repo/",
 		Password: "repo-pass", RESTUsername: "api", CACertPath: "/tmp/ca.pem",
 	}
-	env, global := BuildEnv(repo, "/cache", []string{"PATH=/bin"})
+	env, global := buildCmdArgs(repo, "/cache", []string{"PATH=/bin"})
 	if got := value(env, "RESTIC_REPOSITORY"); got != "rest:https://example.com/repo/" {
 		t.Errorf("RESTIC_REPOSITORY = %q", got)
 	}
@@ -58,15 +64,15 @@ func TestBuildEnvREST(t *testing.T) {
 	}
 }
 
-func TestBuildEnvKeepsUserCache(t *testing.T) {
-	env, _ := BuildEnv(Repository{Location: "/repo"}, "/default", []string{"RESTIC_CACHE_DIR=/mine"})
+func TestBuildCmdArgsKeepsUserCache(t *testing.T) {
+	env, _ := buildCmdArgs(Repository{Location: "/repo"}, "/default", []string{"RESTIC_CACHE_DIR=/mine"})
 	if got := value(env, "RESTIC_CACHE_DIR"); got != "/mine" {
 		t.Errorf("RESTIC_CACHE_DIR = %q, want the parent's", got)
 	}
 }
 
-func TestBuildEnvSFTP(t *testing.T) {
-	env, global := BuildEnv(Repository{Location: "sftp:user@host:/repo"}, "", []string{"PATH=/bin"})
+func TestBuildCmdArgsSFTP(t *testing.T) {
+	env, global := buildCmdArgs(Repository{Location: "sftp:user@host:/repo"}, "", []string{"PATH=/bin"})
 	if value(env, "RESTIC_REST_USERNAME") != "" {
 		t.Error("REST variables set for sftp")
 	}
@@ -74,15 +80,15 @@ func TestBuildEnvSFTP(t *testing.T) {
 		t.Errorf("global = %v", global)
 	}
 
-	_, global = BuildEnv(Repository{Location: "sftp:user@host:/repo"}, "", []string{"RESTIC_SFTP_COMMAND=ssh"})
+	_, global = buildCmdArgs(Repository{Location: "sftp:user@host:/repo"}, "", []string{"RESTIC_SFTP_COMMAND=ssh"})
 	if len(global) != 0 {
 		t.Errorf("global = %v with RESTIC_SFTP_COMMAND set", global)
 	}
 }
 
-func TestBuildEnvS3(t *testing.T) {
+func TestBuildCmdArgsS3(t *testing.T) {
 	parent := []string{"AWS_ACCESS_KEY_ID=id", "AWS_SECRET_ACCESS_KEY=secret", "AWS_DEFAULT_REGION=eu-west-1"}
-	env, global := BuildEnv(Repository{Location: "s3:s3.amazonaws.com/bucket"}, "", parent)
+	env, global := buildCmdArgs(Repository{Location: "s3:s3.amazonaws.com/bucket"}, "", parent)
 	if len(global) != 0 {
 		t.Errorf("global = %v", global)
 	}
