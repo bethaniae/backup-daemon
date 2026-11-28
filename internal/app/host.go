@@ -1,0 +1,90 @@
+package app
+
+import (
+	"sync"
+
+	"github.com/egoist/mygo"
+)
+
+// uiHost is the shell surface the pages need: the window, a way to marshal
+// updates to the main thread, and the native file dialogs.
+type uiHost struct {
+	win *mygo.Window
+	// mu serializes updates when there is no window (headless view tests).
+	mu sync.Mutex
+}
+
+// Window returns the current window, which may be nil before startup or in
+// tests.
+func (h *uiHost) Window() *mygo.Window { return h.win }
+
+// Update marshals a UI mutation to the main thread. When no window exists
+// (headless view tests) it runs inline.
+func (h *uiHost) Update(fn func()) {
+	if h.win != nil {
+		h.win.Update(fn)
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	fn()
+}
+
+// Redraw asks the window to repaint.
+func (h *uiHost) Redraw() {
+	if h.win != nil {
+		h.win.Update(func() {})
+	}
+}
+
+// ChooseFolder opens the native folder picker and returns "" when cancelled.
+func (h *uiHost) ChooseFolder(title, initial string) (string, error) {
+	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+		Parent:            h.win,
+		Title:             title,
+		DefaultPath:       initial,
+		Directory:         true,
+		CreateDirectories: true,
+	})
+	if err != nil || len(paths) == 0 {
+		return "", err
+	}
+	return paths[0], nil
+}
+
+// ChooseFile opens the native file picker and returns "" when cancelled.
+func (h *uiHost) ChooseFile(title, initial string) (string, error) {
+	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+		Parent:      h.win,
+		Title:       title,
+		DefaultPath: initial,
+	})
+	if err != nil || len(paths) == 0 {
+		return "", err
+	}
+	return paths[0], nil
+}
+
+// PickFolder opens the folder picker off the main thread and applies the
+// choice on it.
+func (h *uiHost) PickFolder(title, initial string, apply func(string)) {
+	go func() {
+		path, err := h.ChooseFolder(title, initial)
+		if err != nil || path == "" {
+			return
+		}
+		h.Update(func() { apply(path) })
+	}()
+}
+
+// PickFile opens the file picker off the main thread and applies the choice
+// on it.
+func (h *uiHost) PickFile(title, initial string, apply func(string)) {
+	go func() {
+		path, err := h.ChooseFile(title, initial)
+		if err != nil || path == "" {
+			return
+		}
+		h.Update(func() { apply(path) })
+	}()
+}

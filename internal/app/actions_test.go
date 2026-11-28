@@ -126,24 +126,31 @@ esac
 	svc.ParentEnv = append(os.Environ(), "STATE="+state, "CAPTURE="+capture)
 	notif := &fakeNotifier{ch: make(chan string, 8)}
 	a := &App{
-		store: store, restic: svc, secrets: sec, notifier: notif,
-		view: "sources", repoSel: -1, jobSel: -1, snapSel: -1, contentSel: -1,
+		services: &services{
+			store: store, restic: svc, secrets: sec, notifier: notif,
+			paths: store.Paths(), host: &uiHost{}, status: &appRuntime{},
+		},
+		nav: "sources",
 	}
+	a.resolver = repositoryResolver{store: store, secrets: sec}
 	a.sched = scheduler.New(scheduler.Options{
 		Store: store, Runner: svc, Notifier: notif,
-		Resolver: a.resolveRepository,
+		Resolver: a.resolver.Resolve,
 	})
+	a.sources = newSourcesPage(a.services)
+	a.backups = newBackupsPage(a.services)
+	a.settings = newSettingsPage(a.services)
 	return a, sec, notif, state, capture
 }
 
 func TestSaveRepoStoresSecret(t *testing.T) {
 	a, sec, _, _, _ := actionApp(t)
-	a.repoEditor = repoEditor{
+	a.sources.repoEditor = repoEditor{
 		Loaded: true, Name: "My Source", LocalPath: "/data",
 		Location: "rest:https://example.com/repo/", Password: "secret",
 		RestUsername: "backup", RestPassword: "restsecret",
 	}
-	a.saveRepo()
+	a.sources.saveRepo()
 	cfg := a.config()
 	if len(cfg.Repositories) != 1 {
 		t.Fatalf("repositories = %d", len(cfg.Repositories))
@@ -158,8 +165,8 @@ func TestSaveRepoStoresSecret(t *testing.T) {
 	if sec.m[config.RepoRESTPasswordKey(repo.ID)] != "restsecret" {
 		t.Error("REST password not stored in the credential store")
 	}
-	if a.repoEditor.Status != "Saved." {
-		t.Errorf("status = %q", a.repoEditor.Status)
+	if a.sources.repoEditor.Status != "Saved." {
+		t.Errorf("status = %q", a.sources.repoEditor.Status)
 	}
 	if repo.ID == "" {
 		t.Error("new source has no ID")
@@ -169,8 +176,8 @@ func TestSaveRepoStoresSecret(t *testing.T) {
 func TestSaveRepoFallsBackWhenKeyringUnavailable(t *testing.T) {
 	a, sec, _, _, _ := actionApp(t)
 	sec.disabled = true
-	a.repoEditor = repoEditor{Loaded: true, Name: "Fallback", LocalPath: "/data", Location: "/repo", Password: "keepme"}
-	a.saveRepo()
+	a.sources.repoEditor = repoEditor{Loaded: true, Name: "Fallback", LocalPath: "/data", Location: "/repo", Password: "keepme"}
+	a.sources.saveRepo()
 	repo := a.config().Repositories[0]
 	if repo.Password != "keepme" {
 		t.Errorf("password = %q, want plaintext fallback", repo.Password)
@@ -189,9 +196,9 @@ func TestTestRepo(t *testing.T) {
 		c.Repositories = append(c.Repositories, config.Repository{ID: "r1", Name: "R", LocalPath: "/data", Location: "/repo"})
 		return nil
 	})
-	a.loadRepo(a.config().Repositories[0])
-	a.testRepo()
-	waitStatus(t, a, func() string { return a.repoEditor.Status }, "Connection OK")
+	a.sources.loadRepo(a.config().Repositories[0])
+	a.sources.testRepo()
+	waitStatus(t, a, func() string { return a.sources.repoEditor.Status }, "Connection OK")
 }
 
 func TestTestRepoNotInitialized(t *testing.T) {
@@ -203,9 +210,9 @@ func TestTestRepoNotInitialized(t *testing.T) {
 		c.Repositories = append(c.Repositories, config.Repository{ID: "r1", Name: "R", LocalPath: "/data", Location: "/repo"})
 		return nil
 	})
-	a.loadRepo(a.config().Repositories[0])
-	a.testRepo()
-	waitStatus(t, a, func() string { return a.repoEditor.Status }, "Source not found")
+	a.sources.loadRepo(a.config().Repositories[0])
+	a.sources.testRepo()
+	waitStatus(t, a, func() string { return a.sources.repoEditor.Status }, "Source not found")
 }
 
 func TestInitRepo(t *testing.T) {
@@ -217,9 +224,9 @@ func TestInitRepo(t *testing.T) {
 		c.Repositories = append(c.Repositories, config.Repository{ID: "r1", Name: "R", LocalPath: "/data", Location: "/repo"})
 		return nil
 	})
-	a.loadRepo(a.config().Repositories[0])
-	a.initRepo()
-	waitStatus(t, a, func() string { return a.repoEditor.Status }, "Source initialized")
+	a.sources.loadRepo(a.config().Repositories[0])
+	a.sources.initRepo()
+	waitStatus(t, a, func() string { return a.sources.repoEditor.Status }, "Source initialized")
 	if _, err := os.Stat(filepath.Join(state, "init")); err != nil {
 		t.Error("init did not run:", err)
 	}
@@ -240,11 +247,11 @@ func TestRunJobNow(t *testing.T) {
 		c.Jobs = append(c.Jobs, config.Job{ID: "j1", Name: "Daily", RepositoryID: "r1", Enabled: true, ScheduleTime: config.NewDayTime(8, 30)})
 		return nil
 	})
-	a.loadJob(a.config().Jobs[0])
-	a.jobEditor.Excludes = "*.tmp"
-	a.jobEditor.Tags = "daily, e2e"
-	a.saveJob()
-	a.runJobNow()
+	a.sources.loadJob(a.config().Jobs[0])
+	a.sources.jobEditor.Excludes = "*.tmp"
+	a.sources.jobEditor.Tags = "daily, e2e"
+	a.sources.saveJob()
+	a.sources.runJobNow()
 
 	select {
 	case title := <-notif.ch:
@@ -275,9 +282,9 @@ func waitStatus(t *testing.T, a *App, status func() string, want string) {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		var got string
-		a.mu.Lock()
+		a.host.mu.Lock()
 		got = status()
-		a.mu.Unlock()
+		a.host.mu.Unlock()
 		if strings.Contains(got, want) {
 			return
 		}
@@ -292,7 +299,7 @@ func TestCheckResticMissing(t *testing.T) {
 	a, _, _, _, _ := actionApp(t)
 	a.restic = restic.New(filepath.Join(t.TempDir(), "does-not-exist"), t.TempDir())
 	a.checkRestic()
-	state := a.runtimeSnapshot()
+	state := a.status.Snapshot()
 	if !state.ResticMissing {
 		t.Fatalf("expected restic to be reported missing: %+v", state)
 	}

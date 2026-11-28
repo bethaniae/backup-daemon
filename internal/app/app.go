@@ -3,13 +3,9 @@ package app
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
-	"path/filepath"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -22,9 +18,9 @@ import (
 	"github.com/bethaniae/backup-daemon/resources"
 )
 
-// App is the application state. Runtime state read by the views is guarded
-// by mu; view/editor state is only touched on MyGo's main thread.
-type App struct {
+// services are the long-lived dependencies shared by the shell and pages.
+// They contain no per-screen state.
+type services struct {
 	store    *config.Store
 	restic   *restic.Service
 	sched    *scheduler.Scheduler
@@ -32,49 +28,29 @@ type App struct {
 	secrets  secretStore
 	log      *slog.Logger
 	paths    config.Paths
+	resolver repositoryResolver
+	host     *uiHost
+	status   *appRuntime
+}
 
-	win  *mygo.Window
+func (s *services) config() config.Config { return s.store.Snapshot() }
+
+// App is the application shell. It wires the services, owns the window and
+// tray, routes navigation and coordinates scheduler events. Per-screen state
+// lives with the page that mutates it.
+type App struct {
+	*services
+
 	tray *mygo.Tray
 	// trayPause is the Pause/Resume menu item.
 	trayPause *mygo.MenuItem
 
-	quitting    bool
-	startHidden bool
+	quitting bool
 
-	mu             sync.Mutex
-	backing        bool
-	backingJob     string
-	progress       restic.Progress
-	progressSet    bool
-	recent         []scheduler.RunEntry
-	resticMissing  bool
-	resticVersion  string
-	status         string
-	keyringWarning string
-
-	// Main-thread navigation and editor state.
-	view                                      string
-	repoList, jobList, snapList, contentsList ui.ListState
-	repoSel, jobSel, snapSel, contentSel      int
-
-	repoEditor     repoEditor
-	jobEditor      jobEditor
-	settingsEditor settingsEditor
-
-	// Backup page state.
-	backupRepoID    string
-	snapshots       []restic.Snapshot
-	snapRepoLoaded  string
-	snapLoading     bool
-	contents        []string
-	contentsFor     string
-	contentsLoading bool
-	snapStatus      string
-	snapBusy        bool
-
-	// Confirmation dialogs.
-	confirmRepoDelete bool
-	confirmJobDelete  bool
+	nav      string
+	sources  *sourcesPage
+	backups  *backupsPage
+	settings *settingsPage
 
 	mascot *mascot
 }
@@ -89,52 +65,6 @@ type notifier interface {
 type secretStore interface {
 	config.SecretStore
 	Available() (ok bool, known bool, err error)
-}
-
-// schedulerRunEntry keeps dashboard code short.
-type schedulerRunEntry = scheduler.RunEntry
-
-type repoEditor struct {
-	ID           string
-	Name         string
-	LocalPath    string
-	Location     string
-	Password     string
-	RestUsername string
-	RestPassword string
-	CACertPath   string
-	Notes        string
-	Status       string
-	Busy         bool
-	Loaded       bool
-}
-
-type jobEditor struct {
-	ID       string
-	Name     string
-	RepoID   string
-	Excludes string
-	Tags     string
-	Schedule time.Time
-	Enabled  bool
-	Status   string
-	Busy     bool
-	Loaded   bool
-}
-
-type settingsEditor struct {
-	Loaded         bool
-	ResticPath     string
-	ResticVersion  string
-	RESTURL        string
-	RestUsername   string
-	CACertPath     string
-	DownloadFolder string
-	StartHidden    bool
-	Notifications  bool
-	StartWithOS    bool
-	Ducky          bool
-	Status         string
 }
 
 // New loads config and wires the services.
@@ -155,15 +85,18 @@ func New(log *slog.Logger) (*App, error) {
 	svc := restic.New(cfg.Settings.ResticPath, store.Paths().ResticCache)
 
 	a := &App{
-		store: store, secrets: secretStore, log: log, paths: store.Paths(),
-		restic: svc, view: "dashboard",
-		repoSel: -1, jobSel: -1, snapSel: -1, contentSel: -1,
+		services: &services{
+			store: store, restic: svc, secrets: secretStore, log: log,
+			paths: store.Paths(), host: &uiHost{}, status: &appRuntime{},
+		},
+		nav: "dashboard",
 	}
+	a.resolver = repositoryResolver{store: store, secrets: secretStore}
 	a.notifier = notify.New(a.showWindow, log)
 	a.notifier.SetEnabled(cfg.Settings.NotificationsEnabled)
 	a.sched = scheduler.New(scheduler.Options{
 		Store: store, Runner: svc, Notifier: a.notifier,
-		Resolver: a.resolveRepository,
+		Resolver: a.resolver.Resolve,
 		Events: scheduler.Events{
 			Started:  a.onBackupStarted,
 			Progress: a.onBackupProgress,
@@ -172,7 +105,9 @@ func New(log *slog.Logger) (*App, error) {
 		},
 		Logger: log,
 	})
-	a.startHidden = cfg.Settings.StartHidden
+	a.sources = newSourcesPage(a.services)
+	a.backups = newBackupsPage(a.services)
+	a.settings = newSettingsPage(a.services)
 	if sheet, err := ui.DecodeBitmap(resources.DuckySheet); err == nil {
 		a.mascot = newMascot(sheet)
 	} else {
@@ -198,188 +133,62 @@ func (a *App) Paths() config.Paths { return a.paths }
 
 // StartHidden reports whether the window should start hidden.
 func (a *App) StartHidden() bool {
-	return a.startHidden || mygo.App.WasOpenedAtLogin()
+	return a.config().Settings.StartHidden || mygo.App.WasOpenedAtLogin()
 }
-
-func (a *App) config() config.Config { return a.store.Snapshot() }
 
 func (a *App) redraw() {
-	if a.win != nil {
-		a.win.Update(func() {})
-	}
+	a.host.Redraw()
 }
 
-// --- runtime state -------------------------------------------------------
-
-type runtimeState struct {
-	Backing        bool
-	BackingJob     string
-	Percent        float64
-	Detail         string
-	Indeterminate  bool
-	Recent         []scheduler.RunEntry
-	ResticMissing  bool
-	ResticVersion  string
-	Status         string
-	KeyringWarning string
+// uiUpdate marshals a UI mutation to the main thread. When no window exists
+// (headless view tests) it runs inline.
+func (a *App) uiUpdate(fn func()) {
+	a.host.Update(fn)
 }
 
-func (a *App) runtimeSnapshot() runtimeState {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return runtimeState{
-		Backing:        a.backing,
-		BackingJob:     a.backingJob,
-		Percent:        a.progress.PercentDone * 100,
-		Detail:         progressDetail(a.progress),
-		Indeterminate:  !a.progressSet || a.progress.TotalBytes <= 0 || a.progress.PercentDone <= 0,
-		Recent:         append([]scheduler.RunEntry(nil), a.recent...),
-		ResticMissing:  a.resticMissing,
-		ResticVersion:  a.resticVersion,
-		Status:         a.status,
-		KeyringWarning: a.keyringWarning,
-	}
-}
+// --- scheduler events ----------------------------------------------------
 
 func (a *App) onBackupStarted(job config.Job) {
-	a.mu.Lock()
-	a.backing = true
-	a.backingJob = job.Name
-	a.progress = restic.Progress{}
-	a.progressSet = false
-	a.mu.Unlock()
+	a.status.Started(job)
 	if a.tray != nil {
 		a.tray.SetToolTip("Backing up: " + job.Name)
 	}
-	a.uiUpdate(func() {
-		if a.jobEditor.ID == job.ID {
-			a.jobEditor.Busy = true
-			a.jobEditor.Status = "Running…"
-		}
-	})
+	a.uiUpdate(func() { a.sources.backupStarted(job) })
 	a.redraw()
 }
 
 func (a *App) onBackupProgress(job config.Job, p restic.Progress) {
-	if p.MessageType != "status" {
-		return
+	if a.status.Progress(job, p) {
+		a.redraw()
 	}
-	a.mu.Lock()
-	a.backing = true
-	a.backingJob = job.Name
-	a.progress = p
-	a.progressSet = true
-	a.mu.Unlock()
-	a.redraw()
 }
 
 func (a *App) onBackupFinished(entry scheduler.RunEntry) {
-	a.mu.Lock()
-	a.recent = append(a.recent, entry)
-	if len(a.recent) > 200 {
-		a.recent = a.recent[len(a.recent)-200:]
-	}
-	a.backing = false
-	a.backingJob = ""
-	a.progress = restic.Progress{}
-	a.progressSet = false
-	if entry.Success {
-		a.status = fmt.Sprintf("Last backup: %s (%s)", entry.JobName, entry.TimestampUTC.In(time.Local).Format("Jan 2, 15:04"))
-	} else {
-		a.status = "Last backup failed: " + entry.Detail
-	}
-	a.mu.Unlock()
+	a.status.Finished(entry)
 	if a.tray != nil {
 		a.tray.SetToolTip("Backup Manager")
 	}
 	a.uiUpdate(func() {
-		if a.jobEditor.ID == entry.JobID {
-			a.jobEditor.Busy = false
-			if entry.Success {
-				a.jobEditor.Status = "Done."
-			} else {
-				a.jobEditor.Status = "Failed: " + entry.Detail
-			}
-		}
+		a.sources.backupFinished(entry)
 		// The snapshots on the Backups page are now stale.
-		a.snapRepoLoaded = ""
+		a.backups.invalidate()
 	})
 	a.redraw()
 }
 
 func (a *App) onBackupIdle(job config.Job) {
-	a.mu.Lock()
-	a.backing = false
-	a.backingJob = ""
-	a.progress = restic.Progress{}
-	a.progressSet = false
-	a.mu.Unlock()
+	a.status.Idle()
 	if a.tray != nil {
 		a.tray.SetToolTip("Backup Manager")
 	}
 	a.redraw()
 }
 
-func progressDetail(p restic.Progress) string {
-	var parts []string
-	if p.TotalFiles > 0 {
-		parts = append(parts, fmt.Sprintf("%s / %s files", humanCount(p.FilesDone), humanCount(p.TotalFiles)))
-	}
-	if p.CurrentFile != "" {
-		parts = append(parts, filepath.Base(p.CurrentFile))
-	}
-	if len(parts) == 0 {
-		return "Preparing backup…"
-	}
-	return strings.Join(parts, " — ")
-}
-
-func (a *App) setKeyringWarning(msg string) {
-	a.mu.Lock()
-	a.keyringWarning = msg
-	a.mu.Unlock()
-}
-
 // --- restic plumbing -----------------------------------------------------
-
-// resolveRepository fills in credentials for a configured repository.
-func (a *App) resolveRepository(repo config.Repository) (restic.Repository, error) {
-	cfg := a.config()
-	password, err := config.ResolveRepositoryPassword(repo, a.secrets)
-	if err != nil {
-		return restic.Repository{}, err
-	}
-	user := repo.RestUsername
-	if user == "" {
-		user = cfg.Settings.RestUsername
-	}
-	ca := repo.CACertPath
-	if ca == "" {
-		ca = cfg.Settings.CACertPath
-	}
-	return restic.Repository{
-		Location:     repo.Location,
-		Password:     password,
-		RESTUsername: user,
-		RESTPassword: config.ResolveRESTPassword(repo, a.secrets),
-		CACertPath:   ca,
-		LocalPath:    repo.LocalPath,
-	}, nil
-}
 
 func (a *App) checkRestic() {
 	version, err := a.restic.Version(context.Background())
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if err != nil {
-		a.resticMissing = true
-		a.resticVersion = ""
-		a.status = "restic not found — set its path in Settings."
-	} else {
-		a.resticMissing = false
-		a.resticVersion = version
-		a.status = "Everything is up to date."
-	}
+	a.status.ResticChecked(version, err)
 	a.redraw()
 }
 
@@ -410,30 +219,37 @@ func (a *App) syncAutostart() {
 // --- tray / lifecycle helpers -------------------------------------------
 
 func (a *App) showWindow() {
-	if a.win == nil {
+	win := a.host.Window()
+	if win == nil {
 		return
 	}
-	a.win.Show()
-	if a.win.IsMinimized() {
-		a.win.Restore()
+	win.Show()
+	if win.IsMinimized() {
+		win.Restore()
 	}
-	a.win.Focus()
+	win.Focus()
+}
+
+// navigate switches pages without showing the window.
+func (a *App) navigate(view string) {
+	a.nav = view
+	a.navigated()
 }
 
 func (a *App) openView(view string) {
-	a.view = view
+	a.navigate(view)
 	a.showWindow()
 	a.redraw()
 }
 
-func (a *App) navigated(view string) {
-	switch view {
+func (a *App) navigated() {
+	switch a.nav {
 	case "backups":
-		a.ensureBackups()
+		a.backups.ensure(a.config())
 	case "sources":
-		a.ensureSources()
+		a.sources.ensure(a.config())
 	case "settings":
-		a.ensureSettings(a.config())
+		a.settings.ensure(a.config())
 	}
 }
 
@@ -477,5 +293,3 @@ func parseList(text string, sep string) []string {
 	}
 	return out
 }
-
-var errMissingPassword = errors.New("enter the repository password")

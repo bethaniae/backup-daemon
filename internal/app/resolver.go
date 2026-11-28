@@ -1,0 +1,72 @@
+package app
+
+import (
+	"errors"
+
+	"github.com/bethaniae/backup-daemon/internal/config"
+	"github.com/bethaniae/backup-daemon/internal/restic"
+)
+
+var errMissingPassword = errors.New("enter the repository password")
+
+// repositoryResolver turns configured repositories into restic repositories
+// with credentials filled in.
+type repositoryResolver struct {
+	store   *config.Store
+	secrets secretStore
+}
+
+// Resolve fills in credentials for a saved repository.
+func (r repositoryResolver) Resolve(repo config.Repository) (restic.Repository, error) {
+	cfg := r.store.Snapshot()
+	password, err := config.ResolveRepositoryPassword(repo, r.secrets)
+	if err != nil {
+		return restic.Repository{}, err
+	}
+	return restic.Repository{
+		Location:     repo.Location,
+		Password:     password,
+		RESTUsername: firstNonEmpty(repo.RestUsername, cfg.Settings.RestUsername),
+		RESTPassword: config.ResolveRESTPassword(repo, r.secrets),
+		CACertPath:   firstNonEmpty(repo.CACertPath, cfg.Settings.CACertPath),
+		LocalPath:    repo.LocalPath,
+	}, nil
+}
+
+// ResolveDraft resolves secrets for a possibly unsaved editor. Passwords typed
+// into the form take precedence over the stored ones.
+func (r repositoryResolver) ResolveDraft(repo config.Repository) (restic.Repository, error) {
+	cfg := r.store.Snapshot()
+	password := repo.Password
+	if password == "" && repo.ID != "" {
+		var err error
+		password, err = config.ResolveRepositoryPassword(repo, r.secrets)
+		if err != nil {
+			return restic.Repository{}, err
+		}
+	}
+	if password == "" {
+		return restic.Repository{}, errMissingPassword
+	}
+	restPassword := repo.RestPassword
+	if restPassword == "" && repo.ID != "" {
+		restPassword = config.ResolveRESTPassword(repo, r.secrets)
+	}
+	return restic.Repository{
+		Location:     repo.Location,
+		Password:     password,
+		RESTUsername: firstNonEmpty(repo.RestUsername, cfg.Settings.RestUsername),
+		RESTPassword: restPassword,
+		CACertPath:   firstNonEmpty(repo.CACertPath, cfg.Settings.CACertPath),
+		LocalPath:    repo.LocalPath,
+	}, nil
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}

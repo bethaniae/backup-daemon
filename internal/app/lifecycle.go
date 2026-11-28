@@ -69,7 +69,7 @@ func Run(log *slog.Logger) error {
 }
 
 func (a *App) createWindow() {
-	a.win = mygo.NewWindow(mygo.WindowOptions{
+	win := mygo.NewWindow(mygo.WindowOptions{
 		Title:     "Backup Manager",
 		Width:     900,
 		Height:    600,
@@ -78,7 +78,8 @@ func (a *App) createWindow() {
 		Hidden:    a.StartHidden(),
 		Content:   ui.View(a.rootView),
 	})
-	a.win.OnClose(func(e *mygo.CloseEvent) {
+	a.host.win = win
+	win.OnClose(func(e *mygo.CloseEvent) {
 		if a.quitting {
 			return
 		}
@@ -89,18 +90,18 @@ func (a *App) createWindow() {
 			return
 		}
 		e.PreventDefault()
-		a.win.Hide()
+		win.Hide()
 	})
 	if a.mascot != nil {
 		a.mascot.active = !a.StartHidden()
 	}
-	a.win.OnFocus(func() {
+	win.OnFocus(func() {
 		if a.mascot != nil {
 			a.mascot.active = true
 		}
-		a.win.Invalidate()
+		win.Invalidate()
 	})
-	a.win.OnBlur(func() {
+	win.OnBlur(func() {
 		if a.mascot != nil {
 			a.mascot.active = false
 		}
@@ -109,6 +110,6 @@ func (a *App) createWindow() {
 	// A notification shown before the first frame is fine; a hidden start
 	// still builds the window so tray actions can show it instantly.
 	if a.StartHidden() {
-		a.win.Hide()
+		win.Hide()
 	}
 }

@@ -31,9 +31,12 @@ Known implementation notes and deviations:
 - MyGo is pinned to **v0.10.0**; the API sketches in this plan were adjusted to
   the real v0.10 API (for example `Content: ui.View(...)`, `mygo.NewTray`,
   `Window.Update`, and `ui.SelectBase`).
-- Native views live in `internal/app` rather than `internal/ui`, because they
-  are methods on `app.App`; this avoids plumbing an app interface through a
-  separate package.
+- Native views live in `internal/app` rather than `internal/ui`. Each screen
+  owns its editor and list state in a page controller (`sourcesPage`,
+  `backupsPage`, `settingsPage`); `App` is the composition root and only keeps
+  window, tray, navigation and scheduler coordination. This avoids plumbing an
+  app interface through a separate package while keeping per-screen state
+  separate.
 - On Linux the app sets `MYGO_GPU=0` by default to keep idle RSS near 50 MB
   (OpenGL loads ~50 MB of Mesa/LLVM shared mappings). `MYGO_GPU=1` opts back in.
   The ducky pauses when the window is not focused.

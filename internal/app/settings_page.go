@@ -11,10 +11,36 @@ import (
 	"github.com/bethaniae/backup-daemon/internal/restic"
 )
 
-func (a *App) settingsView(c *ui.Context, cfg config.Config) {
-	a.ensureSettings(cfg)
-	e := &a.settingsEditor
-	runtime := a.runtimeSnapshot()
+type settingsEditor struct {
+	Loaded         bool
+	ResticPath     string
+	ResticVersion  string
+	RESTURL        string
+	RestUsername   string
+	CACertPath     string
+	DownloadFolder string
+	StartHidden    bool
+	Notifications  bool
+	StartWithOS    bool
+	Ducky          bool
+	Status         string
+}
+
+// settingsPage owns the Settings screen editor. All fields are
+// main-thread-only.
+type settingsPage struct {
+	svc    *services
+	editor settingsEditor
+}
+
+func newSettingsPage(svc *services) *settingsPage {
+	return &settingsPage{svc: svc}
+}
+
+func (p *settingsPage) view(c *ui.Context, cfg config.Config) {
+	p.ensure(cfg)
+	e := &p.editor
+	state := p.svc.status.Snapshot()
 
 	ui.Scroll(c).Fill().Padding(20).Children(func() {
 		ui.Column(c).Gap(14).Children(func() {
@@ -25,13 +51,13 @@ func (a *App) settingsView(c *ui.Context, cfg config.Config) {
 					ui.Field(c, "restic binary", func() {
 						ui.Row(c).Gap(6).Children(func() {
 							ui.TextInput(c, &e.ResticPath).Grow(1).Placeholder("restic (leave default to use PATH)")
-							ui.Button(c, "Test restic").OnClick(a.testResticPath)
+							ui.Button(c, "Test restic").OnClick(p.testResticPath)
 						})
 					}).Description("Shown as detected by `restic version`.")
 					ui.Field(c, "Detected version", func() {
 						version := e.ResticVersion
 						if version == "" {
-							version = runtime.ResticVersion
+							version = state.ResticVersion
 						}
 						if version == "" {
 							version = "not checked yet"
@@ -48,7 +74,7 @@ func (a *App) settingsView(c *ui.Context, cfg config.Config) {
 						ui.Row(c).Gap(6).Children(func() {
 							ui.TextInput(c, &e.CACertPath).Grow(1).Placeholder("PEM file for --cacert (optional)")
 							ui.Button(c, "Browse…").OnClick(func() {
-								a.pickFile("Choose a CA certificate", e.CACertPath, func(p string) { e.CACertPath = p })
+								p.svc.host.PickFile("Choose a CA certificate", e.CACertPath, func(path string) { e.CACertPath = path })
 							})
 						})
 					})
@@ -56,7 +82,7 @@ func (a *App) settingsView(c *ui.Context, cfg config.Config) {
 						ui.Row(c).Gap(6).Children(func() {
 							ui.TextInput(c, &e.DownloadFolder).Grow(1).Placeholder("Default folder for pulled copies")
 							ui.Button(c, "Browse…").OnClick(func() {
-								a.pickFolder("Default download folder for pulled copies", e.DownloadFolder, func(p string) { e.DownloadFolder = p })
+								p.svc.host.PickFolder("Default download folder for pulled copies", e.DownloadFolder, func(path string) { e.DownloadFolder = path })
 							})
 						})
 					})
@@ -73,24 +99,24 @@ func (a *App) settingsView(c *ui.Context, cfg config.Config) {
 						ui.Spacer(c)
 						ui.Link(c, "Ducky art by CazBee ↗", "https://caz-bee.itch.io/ducky-3").FontSize(11)
 					})
-					if a.secrets != nil {
-						if ok, known, err := a.secrets.Available(); known && !ok {
+					if p.svc.secrets != nil {
+						if ok, known, err := p.svc.secrets.Available(); known && !ok {
 							errorText(c, "The OS credential store is unavailable. Repository passwords are kept in config.json; protect that file.")
 							if err != nil {
 								muted(c, err.Error())
 							}
 						}
 					}
-					for _, warning := range a.store.Warnings() {
+					for _, warning := range p.svc.store.Warnings() {
 						errorText(c, warning)
 					}
 				})
 			})
 
 			ui.Row(c).Gap(10).Children(func() {
-				ui.PrimaryButton(c, "Save settings").OnClick(a.saveSettings)
+				ui.PrimaryButton(c, "Save settings").OnClick(p.saveSettings)
 				ui.Button(c, "Open app-data folder").OnClick(func() {
-					mygo.Shell.OpenPath(a.paths.Dir)
+					mygo.Shell.OpenPath(p.svc.paths.Dir)
 				})
 			})
 			if e.Status != "" {
@@ -100,8 +126,8 @@ func (a *App) settingsView(c *ui.Context, cfg config.Config) {
 	})
 }
 
-func (a *App) ensureSettings(cfg config.Config) {
-	e := &a.settingsEditor
+func (p *settingsPage) ensure(cfg config.Config) {
+	e := &p.editor
 	if e.Loaded {
 		return
 	}
@@ -121,18 +147,18 @@ func (a *App) ensureSettings(cfg config.Config) {
 	e.StartWithOS = s.StartWithOS
 	e.Ducky = s.ActivateDucky
 	e.Loaded = true
-	a.loadResticVersion()
+	p.loadResticVersion()
 }
 
-func (a *App) loadResticVersion() {
-	e := &a.settingsEditor
+func (p *settingsPage) loadResticVersion() {
+	e := &p.editor
 	path := e.ResticPath
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		svc := restic.New(path, a.paths.ResticCache)
+		svc := restic.New(path, p.svc.paths.ResticCache)
 		version, err := svc.Version(ctx)
-		a.uiUpdate(func() {
+		p.svc.host.Update(func() {
 			if err != nil {
 				e.ResticVersion = "Not found: " + err.Error()
 			} else {
@@ -142,21 +168,21 @@ func (a *App) loadResticVersion() {
 	}()
 }
 
-func (a *App) testResticPath() {
-	a.loadResticVersion()
-	a.settingsEditor.Status = "Checking restic…"
+func (p *settingsPage) testResticPath() {
+	p.loadResticVersion()
+	p.editor.Status = "Checking restic…"
 }
 
-func (a *App) saveSettings() {
-	e := &a.settingsEditor
+func (p *settingsPage) saveSettings() {
+	e := &p.editor
 	path := e.ResticPath
 	if path == "" {
 		path = "restic"
 	}
 	e.ResticPath = path
-	a.restic.SetBinary(path)
+	p.svc.restic.SetBinary(path)
 
-	err := a.store.Update(func(c *config.Config) error {
+	err := p.svc.store.Update(func(c *config.Config) error {
 		s := &c.Settings
 		s.ResticPath = path
 		s.StartHidden = e.StartHidden
@@ -178,13 +204,12 @@ func (a *App) saveSettings() {
 		e.Status = "Save failed: " + err.Error()
 		return
 	}
-	a.notifier.SetEnabled(e.Notifications)
-	a.startHidden = e.StartHidden
+	p.svc.notifier.SetEnabled(e.Notifications)
 	if err := mygo.App.SetOpenAtLogin(e.StartWithOS); err != nil {
 		e.Status = "Saved, but start at login could not be changed: " + err.Error()
 	} else {
 		e.Status = "Settings saved."
 	}
-	a.loadResticVersion()
-	a.redraw()
+	p.loadResticVersion()
+	p.svc.host.Redraw()
 }

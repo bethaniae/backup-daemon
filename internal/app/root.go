@@ -13,14 +13,14 @@ func (a *App) rootView(c *ui.Context) {
 		ui.Column(c).Width(220).Padding(14, 16).Gap(10).Background(t.Surface).Children(func() {
 			ui.Text(c, "Backup Manager").FontSize(18).Bold()
 			ui.Textf(c, "version %s", version.Current()).FontSize(11).TextColor(t.TextMuted)
-			nav := ui.Sidebar(c, &a.view, func() {
+			nav := ui.Sidebar(c, &a.nav, func() {
 				ui.SidebarItem(c, "dashboard", nil, "Dashboard")
 				ui.SidebarItem(c, "sources", nil, "Sources")
 				ui.SidebarItem(c, "backups", nil, "Backups")
 				ui.SidebarItem(c, "settings", nil, "Settings")
 			}).Grow(1).Background(ui.Transparent)
 			if nav.Changed() {
-				a.navigated(a.view)
+				a.navigated()
 			}
 			ui.Spacer(c)
 			state := "Schedule active"
@@ -28,19 +28,19 @@ func (a *App) rootView(c *ui.Context) {
 				state = "Schedule paused"
 			}
 			ui.Text(c, state).FontSize(11).TextColor(t.TextMuted)
-			if a.runtimeSnapshot().Backing {
+			if a.status.Snapshot().Backing {
 				ui.Text(c, "Backing up…").FontSize(11).TextColor(t.Accent)
 			}
 		})
 
 		ui.Column(c).Grow(1).Children(func() {
-			switch a.view {
+			switch a.nav {
 			case "sources":
-				a.sourcesView(c, cfg)
+				a.sources.view(c, cfg)
 			case "backups":
-				a.backupsView(c, cfg)
+				a.backups.view(c, cfg)
 			case "settings":
-				a.settingsView(c, cfg)
+				a.settings.view(c, cfg)
 			default:
 				a.dashboardView(c, cfg)
 			}

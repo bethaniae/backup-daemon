@@ -8,11 +8,15 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/bethaniae/backup-daemon/internal/config"
+	"github.com/bethaniae/backup-daemon/internal/scheduler"
 )
+
+// schedulerRunEntry keeps dashboard code short.
+type schedulerRunEntry = scheduler.RunEntry
 
 func (a *App) dashboardView(c *ui.Context, cfg config.Config) {
 	t := c.Theme()
-	state := a.runtimeSnapshot()
+	state := a.status.Snapshot()
 	last := lastSuccessful(cfg)
 
 	ui.Scroll(c).Fill().Padding(20, 20).Children(func() {
@@ -55,8 +59,7 @@ func (a *App) dashboardView(c *ui.Context, cfg config.Config) {
 				ui.Button(c, "Pull a copy from a backup").
 					MinWidth(190).MinHeight(46).
 					OnClick(func() {
-						a.view = "backups"
-						a.navigated("backups")
+						a.navigate("backups")
 					})
 			})
 

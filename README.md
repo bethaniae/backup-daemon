@@ -145,7 +145,7 @@ backup-daemon/
   mygo.json               MyGo app metadata and Linux dependencies
   resources/              icon, tray icon, ducky spritesheet
   internal/
-    app/                  state, lifecycle, tray, native UI views
+    app/                  shell, page controllers, lifecycle, tray, native views
     config/               config.json schema, migration, data paths
     restic/               restic subprocess wrapper and JSON streaming
     scheduler/            60-second ticker, per-job locks, run history
@@ -154,9 +154,12 @@ backup-daemon/
     version/              build/packaged version
 ```
 
-The UI is immediate-mode native UI: `app.App` holds the state, view functions
-build the window from it, and long work runs in goroutines that marshal updates
-through `Window.Update`. The scheduler owns exactly one in-flight run per job.
+The UI is immediate-mode native UI: `app.App` is the composition root that
+wires services, owns the window/tray and routes navigation. Each screen owns its
+own editor and list state in a page controller (`sourcesPage`, `backupsPage`,
+`settingsPage`); view functions build the window from that state. Long work runs
+in goroutines and marshals updates through `Window.Update`. The scheduler owns
+exactly one in-flight run per job.
 
 ### Rendering on Linux
 
