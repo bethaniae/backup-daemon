@@ -7,10 +7,6 @@ import (
 	"time"
 )
 
-// SchemaVersion is the current config schema. The C# app ignored unknown
-// fields, so adding this is backward compatible.
-const SchemaVersion = 1
-
 // Repository is one restic repository plus the local folder backed up to it.
 type Repository struct {
 	ID           string  `json:"Id"`

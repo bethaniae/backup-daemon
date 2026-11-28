@@ -25,14 +25,12 @@ type Store struct {
 	lastErr   error
 }
 
-// New returns a store backed by the system credential store.
+var _ config.SecretStore = (*Store)(nil)
+
 func New() *Store {
 	return &Store{mod: mygo.Secrets.Service(Service)}
 }
 
-var _ config.SecretStore = (*Store)(nil)
-
-// Get reads a secret.
 func (s *Store) Get(key string) (string, error) {
 	v, err := s.mod.Get(key)
 	if err == nil {

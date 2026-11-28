@@ -25,6 +25,13 @@ type Service struct {
 	cacheDir   string
 }
 
+// BackupJob is the job-specific part of a backup.
+type BackupJob struct {
+	LocalPath string
+	Excludes  []string
+	Tags      []string
+}
+
 // New returns a service for a restic binary and cache directory.
 func New(binary, cacheDir string) *Service {
 	if strings.TrimSpace(binary) == "" {
@@ -43,18 +50,18 @@ func (s *Service) SetBinary(binary string) {
 	s.mu.Unlock()
 }
 
-// Binary returns the restic executable.
-func (s *Service) Binary() string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.binaryName
-}
-
 // SetCacheDir changes the RESTIC_CACHE_DIR used for later commands.
 func (s *Service) SetCacheDir(dir string) {
 	s.mu.Lock()
 	s.cacheDir = dir
 	s.mu.Unlock()
+}
+
+// Binary returns the restic executable.
+func (s *Service) binary() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.binaryName
 }
 
 func (s *Service) cacheDirValue() string {
@@ -63,101 +70,11 @@ func (s *Service) cacheDirValue() string {
 	return s.cacheDir
 }
 
-// BackupJob is the job-specific part of a backup.
-type BackupJob struct {
-	LocalPath string
-	Excludes  []string
-	Tags      []string
-}
-
-func (s *Service) binary() string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if strings.TrimSpace(s.binaryName) == "" {
-		return "restic"
-	}
-	return s.binaryName
-}
-
 func (s *Service) parentEnv() []string {
 	if s.ParentEnv != nil {
 		return s.ParentEnv
 	}
 	return os.Environ()
-}
-
-// BuildEnv returns the environment and global flags for a repository.
-// Passwords never appear in argv. It is exported for tests.
-func BuildEnv(repo Repository, cacheDir string, parent []string) ([]string, []string) {
-	clean, urlUser, urlPass := SplitRESTCredentials(repo.Location)
-	env := append([]string(nil), parent...)
-	env = setEnv(env, "RESTIC_REPOSITORY", clean)
-	env = setEnv(env, "RESTIC_PASSWORD", repo.Password)
-	if cacheDir != "" && envValue(env, "RESTIC_CACHE_DIR") == "" {
-		env = setEnv(env, "RESTIC_CACHE_DIR", cacheDir)
-	}
-
-	var global []string
-	switch BackendOf(repo.Location) {
-	case BackendREST:
-		user := repo.RESTUsername
-		if user == "" {
-			user = urlUser
-		}
-		pass := repo.RESTPassword
-		if pass == "" {
-			pass = urlPass
-		}
-		if user != "" {
-			env = setEnv(env, "RESTIC_REST_USERNAME", user)
-		}
-		if pass != "" {
-			env = setEnv(env, "RESTIC_REST_PASSWORD", pass)
-		}
-		if repo.CACertPath != "" {
-			global = append(global, "--cacert", repo.CACertPath)
-		}
-	case BackendSFTP:
-		// Scheduled runs must not hang on a password or passphrase prompt.
-		// Host keys still come from the user's ~/.ssh/known_hosts: this app
-		// deliberately has no in-app host-key management.
-		if envValue(env, "RESTIC_SFTP_COMMAND") == "" {
-			global = append(global, "-o", "sftp.args=-oBatchMode=yes")
-		}
-	}
-	return env, global
-}
-
-func envValue(env []string, key string) string {
-	for _, kv := range env {
-		k, v, ok := strings.Cut(kv, "=")
-		if ok && strings.EqualFold(k, key) {
-			return v
-		}
-	}
-	return ""
-}
-
-func setEnv(env []string, key, value string) []string {
-	for i, kv := range env {
-		k, _, ok := strings.Cut(kv, "=")
-		if ok && strings.EqualFold(k, key) {
-			env[i] = key + "=" + value
-			return env
-		}
-	}
-	return append(env, key+"="+value)
-}
-
-func (s *Service) command(ctx context.Context, repo Repository, args ...string) (*exec.Cmd, []string) {
-	env, global := BuildEnv(repo, s.cacheDirValue(), s.parentEnv())
-	all := make([]string, 0, len(global)+len(args))
-	all = append(all, global...)
-	all = append(all, args...)
-	cmd := exec.CommandContext(ctx, s.binary(), all...)
-	cmd.Env = env
-	configureProcess(cmd)
-	return cmd, all
 }
 
 // Version returns the output of `restic version`.
@@ -173,12 +90,6 @@ func (s *Service) Version(ctx context.Context) (string, error) {
 	return strings.TrimSpace(stdout.String()), nil
 }
 
-// IsInitialized reports whether a repository already exists.
-func (s *Service) IsInitialized(ctx context.Context, repo Repository) bool {
-	out, err := s.output(ctx, repo, "snapshots", "--json", "--last", "1")
-	return err == nil && out != nil
-}
-
 // Init initializes a repository without ever overwriting an existing one.
 func (s *Service) Init(ctx context.Context, repo Repository) (InitResult, error) {
 	if strings.TrimSpace(repo.Location) == "" || strings.TrimSpace(repo.Password) == "" {
@@ -191,6 +102,12 @@ func (s *Service) Init(ctx context.Context, repo Repository) (InitResult, error)
 		return InitResult{Success: false, Message: err.Error()}, err
 	}
 	return InitResult{Success: true, Message: "Source initialized."}, nil
+}
+
+// IsInitialized reports whether a repository already exists.
+func (s *Service) IsInitialized(ctx context.Context, repo Repository) bool {
+	out, err := s.output(ctx, repo, "snapshots", "--json", "--last", "1")
+	return err == nil && out != nil
 }
 
 // Snapshots lists the repository's snapshots.
@@ -404,6 +321,83 @@ func (s *Service) ListContents(ctx context.Context, repo Repository, snapshotID 
 		return nil, fmt.Errorf("read restic ls: %w", scanErr)
 	}
 	return paths, nil
+}
+
+// BuildEnv returns the environment and global flags for a repository.
+// Passwords never appear in argv. It is exported for tests.
+func buildCmdArgs(repo Repository, cacheDir string, parent []string) (args []string, env []string) {
+	creds, err := ParseRESTCredentials(repo.Location)
+	if err != nil {
+		return []string{}, []string{}
+	}
+	env = append([]string(nil), parent...)
+	env = setEnv(env, "RESTIC_REPOSITORY", creds.RepoUrl)
+	env = setEnv(env, "RESTIC_PASSWORD", repo.Password)
+	if cacheDir != "" && envValue(env, "RESTIC_CACHE_DIR") == "" {
+		env = setEnv(env, "RESTIC_CACHE_DIR", cacheDir)
+	}
+
+	var global []string
+	switch BackendOf(repo.Location) {
+	case BackendREST:
+		user := repo.RESTUsername
+		if user == "" {
+			user = creds.Username
+		}
+		if user != "" {
+			env = setEnv(env, "RESTIC_REST_USERNAME", user)
+		}
+		pass := repo.RESTPassword
+		if pass == "" {
+			pass = creds.Password
+		}
+		if pass != "" {
+			env = setEnv(env, "RESTIC_REST_PASSWORD", pass)
+		}
+		if repo.CACertPath != "" {
+			global = append(global, "--cacert", repo.CACertPath)
+		}
+	case BackendSFTP:
+		// Scheduled runs must not hang on a password or passphrase prompt.
+		// Host keys still come from the user's ~/.ssh/known_hosts: this app
+		// deliberately has no in-app host-key management.
+		if envValue(env, "RESTIC_SFTP_COMMAND") == "" {
+			global = append(global, "-o", "sftp.args=-oBatchMode=yes")
+		}
+	}
+	return env, global
+}
+
+func envValue(env []string, key string) string {
+	for _, kv := range env {
+		k, v, ok := strings.Cut(kv, "=")
+		if ok && strings.EqualFold(k, key) {
+			return v
+		}
+	}
+	return ""
+}
+
+func setEnv(env []string, key, value string) []string {
+	for i, kv := range env {
+		k, _, ok := strings.Cut(kv, "=")
+		if ok && strings.EqualFold(k, key) {
+			env[i] = key + "=" + value
+			return env
+		}
+	}
+	return append(env, key+"="+value)
+}
+
+func (s *Service) command(ctx context.Context, repo Repository, args ...string) (*exec.Cmd, []string) {
+	env, global := buildCmdArgs(repo, s.cacheDirValue(), s.parentEnv())
+	all := make([]string, 0, len(global)+len(args))
+	all = append(all, global...)
+	all = append(all, args...)
+	cmd := exec.CommandContext(ctx, s.binary(), all...)
+	cmd.Env = env
+	configureProcess(cmd)
+	return cmd, all
 }
 
 // output runs restic and returns stdout.

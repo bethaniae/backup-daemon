@@ -1,5 +1,3 @@
-// Package notify wraps desktop notifications, keeping the wording used by
-// the C# application.
 package notify
 
 import (

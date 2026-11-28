@@ -1,9 +1,18 @@
 package restic
 
 import (
+	"fmt"
 	"net/url"
 	"strings"
+
+	"github.com/docker/docker/libcontainerd/local"
 )
+
+type Credentials struct {
+	RepoUrl  string
+	Username string
+	Password string
+}
 
 // SplitRESTCredentials removes HTTP basic-auth credentials embedded in a
 // rest: location and returns them separately. A location without
@@ -11,37 +20,30 @@ import (
 //
 //	rest:https://user:pass@example.com/repo/
 //	-> rest:https://example.com/repo/, username "user", password "pass"
-func SplitRESTCredentials(location string) (clean, username, password string) {
-	clean = location
+func ParseRESTCredentials(location string) (Credentials, error) {
+	creds := Credentials{}
 	if !hasPrefixFold(location, "rest:") {
-		return clean, "", ""
+		return creds, fmt.Errorf("missing rest prefix in url %s", location)
 	}
 	raw := location[len("rest:"):]
 	u, err := url.Parse(raw)
 	if err != nil {
-		return clean, "", ""
+		return creds, fmt.Errorf("error when parsing url: %w", err)
 	}
 	if u.User == nil {
-		return clean, "", ""
+		return creds, fmt.Errorf("user is nil from url: %s", location)
 	}
-	username = u.User.Username()
+	creds.Username = u.User.Username()
 	if p, ok := u.User.Password(); ok {
-		password = p
+		creds.Password = p
 	}
-	if username == "" && password == "" {
-		return clean, "", ""
+	if creds.Username == "" && creds.Password == "" {
+		return creds, fmt.Errorf("credentials cannot be null in url: %s", location)
 	}
 	u.User = nil
-	// url.URL.String keeps the path, query and trailing slash. restic accepts
-	// the result, and no secret remains in the config or argv.
-	clean = "rest:" + u.String()
-	return clean, username, password
-}
 
-// HasRESTCredentials reports whether a rest: location embeds a password.
-func HasRESTCredentials(location string) bool {
-	_, _, password := SplitRESTCredentials(location)
-	return password != ""
+	creds.RepoUrl = "rest:" + u.String()
+	return creds, nil
 }
 
 // normalizeError trims restic's stderr for an error message.
