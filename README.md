@@ -21,11 +21,12 @@ removed, and earlier releases remain available for rollback (see
   time, with per-job excludes and tags. The schedule survives restarts; a job
   whose time has passed runs on the next 60-second tick.
 - **Manual sync** — run the first enabled job from the tray or dashboard, or a
-  specific job from the Sources page.
+  specific job from the Jobs page.
 - **Sources and jobs** — add, edit, test, initialize, and delete restic
-  repositories; configure local folders, schedules, excludes, and tags.
+  repositories on the Sources page; configure schedules, excludes, and tags on
+  the Jobs page.
 - **Snapshot browsing and restore** — list snapshots, inspect their contents,
-  and restore one into a folder.
+  restore one into a folder, or save individual files from the Explorer page.
 - **Recent runs** — success/failure, duration, and bytes added in the dashboard.
 - **Notifications** — completion and failure notifications for manual and
   scheduled runs; clicking one focuses the window.

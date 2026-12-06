@@ -18,6 +18,7 @@ func (a *App) rootView(c *ui.Context) {
 				ui.SidebarItem(c, "sources", nil, "Sources")
 				ui.SidebarItem(c, "jobs", nil, "Jobs")
 				ui.SidebarItem(c, "backups", nil, "Backups")
+				ui.SidebarItem(c, "explorer", nil, "Explorer")
 				ui.SidebarItem(c, "settings", nil, "Settings")
 			}).Grow(1).Background(ui.Transparent)
 			if nav.Changed() {
@@ -42,6 +43,8 @@ func (a *App) rootView(c *ui.Context) {
 				a.jobs.View(c, cfg)
 			case "backups":
 				a.backups.View(c, cfg)
+			case "explorer":
+				a.explorer.View(c, cfg)
 			case "settings":
 				a.settings.View(c, cfg)
 			default:

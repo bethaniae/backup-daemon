@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -269,8 +270,8 @@ func (s *Service) Check(ctx context.Context, repo Repository, progress func(stri
 	return nil
 }
 
-// ListContents lists the paths in a snapshot.
-func (s *Service) ListContents(ctx context.Context, repo Repository, snapshotID string) ([]string, error) {
+// Nodes lists the entries of a snapshot with their types and sizes.
+func (s *Service) Nodes(ctx context.Context, repo Repository, snapshotID string) ([]Node, error) {
 	cmd, _ := s.command(ctx, repo, "ls", "--json", snapshotID)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -281,8 +282,18 @@ func (s *Service) ListContents(ctx context.Context, repo Repository, snapshotID 
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start restic: %w", err)
 	}
-	var paths []string
+	var nodes []Node
 	seen := map[string]struct{}{}
+	add := func(n Node) {
+		if n.Path == "" {
+			return
+		}
+		if _, ok := seen[n.Path]; ok {
+			return
+		}
+		seen[n.Path] = struct{}{}
+		nodes = append(nodes, n)
+	}
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	for scanner.Scan() {
@@ -294,22 +305,12 @@ func (s *Service) ListContents(ctx context.Context, repo Repository, snapshotID 
 		if err := json.Unmarshal(line, &node); err != nil {
 			continue
 		}
-		add := func(p string) {
-			if p == "" {
-				return
-			}
-			if _, ok := seen[p]; ok {
-				return
-			}
-			seen[p] = struct{}{}
-			paths = append(paths, p)
-		}
 		if len(node.Nodes) > 0 {
 			for _, n := range node.Nodes {
-				add(n.Path)
+				add(n)
 			}
 		} else {
-			add(node.Path)
+			add(node)
 		}
 	}
 	scanErr := scanner.Err()
@@ -320,7 +321,40 @@ func (s *Service) ListContents(ctx context.Context, repo Repository, snapshotID 
 	if scanErr != nil {
 		return nil, fmt.Errorf("read restic ls: %w", scanErr)
 	}
+	return nodes, nil
+}
+
+// ListContents lists the paths in a snapshot.
+func (s *Service) ListContents(ctx context.Context, repo Repository, snapshotID string) ([]string, error) {
+	nodes, err := s.Nodes(ctx, repo, snapshotID)
+	if err != nil {
+		return nil, err
+	}
+	paths := make([]string, len(nodes))
+	for i, n := range nodes {
+		paths[i] = n.Path
+	}
 	return paths, nil
+}
+
+// Dump writes the contents of a file in a snapshot to w.
+func (s *Service) Dump(ctx context.Context, repo Repository, snapshotID, path string, w io.Writer) error {
+	if strings.TrimSpace(snapshotID) == "" {
+		return errors.New("snapshot ID is required")
+	}
+	if strings.TrimSpace(path) == "" {
+		return errors.New("path is required")
+	}
+	cmd, all := s.command(ctx, repo, "dump", snapshotID, path)
+	var stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = w, &stderr
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("restic %s: %s", strings.Join(all, " "), normalizeError(stderr.String()))
+	}
+	return nil
 }
 
 // buildCmdArgs returns the environment and global flags for a repository.

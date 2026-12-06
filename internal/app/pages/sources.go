@@ -131,6 +131,21 @@ func (p *SourcesPage) SelectRepo(r config.Repository) {
 	p.LoadRepo(r)
 }
 
+// SelectedID returns the source the Sources page shows, for another
+// page's default choice.
+func (p *SourcesPage) SelectedID(cfg config.Config) string {
+	if p.repoEditor.ID != "" {
+		return p.repoEditor.ID
+	}
+	if p.repoSel >= 0 && p.repoSel < len(cfg.Repositories) {
+		return cfg.Repositories[p.repoSel].ID
+	}
+	if len(cfg.Repositories) > 0 {
+		return cfg.Repositories[0].ID
+	}
+	return ""
+}
+
 func (p *SourcesPage) NewRepo() {
 	p.repoSel = -1
 	loc := ""

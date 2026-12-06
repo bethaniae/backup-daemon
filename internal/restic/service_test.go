@@ -1,6 +1,7 @@
 package restic
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -191,6 +192,35 @@ echo '{"nodes":[{"path":"/b"},{"path":"/c"}]}'`)
 	want := []string{"/a", "/b", "/c"}
 	if strings.Join(paths, ",") != strings.Join(want, ",") {
 		t.Fatalf("paths = %v, want %v", paths, want)
+	}
+}
+
+func TestNodesKeepsTypesAndSizes(t *testing.T) {
+	svc := fakeRestic(t, `echo '{"path":"/a","type":"dir"}'
+echo '{"nodes":[{"path":"/a/b.txt","type":"file","size":12}]}'`)
+	nodes, err := svc.Nodes(context.Background(), Repository{Location: "/repo"}, "snap")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Node{{Path: "/a", Type: "dir"}, {Path: "/a/b.txt", Type: "file", Size: 12}}
+	if len(nodes) != len(want) {
+		t.Fatalf("nodes = %+v, want %+v", nodes, want)
+	}
+	for i := range want {
+		if nodes[i].Path != want[i].Path || nodes[i].Type != want[i].Type || nodes[i].Size != want[i].Size {
+			t.Errorf("node %d = %+v, want %+v", i, nodes[i], want[i])
+		}
+	}
+}
+
+func TestDumpWritesFileContents(t *testing.T) {
+	svc := fakeRestic(t, `printf 'hello'`)
+	var out bytes.Buffer
+	if err := svc.Dump(context.Background(), Repository{Location: "/repo"}, "snap", "/a.txt", &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.String() != "hello" {
+		t.Errorf("dump = %q, want hello", out.String())
 	}
 }
 

@@ -54,6 +54,15 @@ func (h *UiHost) ChooseFolder(title, initial string) (string, error) {
 	return paths[0], nil
 }
 
+// ChooseSave opens the native save dialog and returns "" when cancelled.
+func (h *UiHost) ChooseSave(title, initial string) (string, error) {
+	return mygo.Dialog.Save(mygo.SaveDialogOptions{
+		Parent:      h.win,
+		Title:       title,
+		DefaultPath: initial,
+	})
+}
+
 // ChooseFile opens the native file picker and returns "" when cancelled.
 func (h *UiHost) ChooseFile(title, initial string) (string, error) {
 	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{

@@ -40,6 +40,7 @@ type App struct {
 	sources   *pages.SourcesPage
 	jobs      *pages.JobsPage
 	backups   *pages.BackupsPage
+	explorer  *pages.ExplorerPage
 	settings  *pages.SettingsPage
 
 	mascot *components.Mascot
@@ -94,6 +95,7 @@ func New(log *slog.Logger) (*App, error) {
 	a.sources = pages.NewSourcesPage(a.Services)
 	a.jobs = pages.NewJobsPage(a.Services)
 	a.backups = pages.NewBackupsPage(a.Services)
+	a.explorer = pages.NewExplorerPage(a.Services, a.sources.SelectedID)
 	a.settings = pages.NewSettingsPage(a.Services)
 	if sheet, err := ui.DecodeBitmap(resources.DuckySheet); err == nil {
 		a.mascot = components.NewMascot(sheet)
@@ -237,6 +239,8 @@ func (a *App) navigated() {
 		a.sources.Ensure(a.Config())
 	case "jobs":
 		a.jobs.Ensure(a.Config())
+	case "explorer":
+		a.explorer.Ensure(a.Config())
 	case "settings":
 		a.settings.Ensure(a.Config())
 	}
