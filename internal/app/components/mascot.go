@@ -18,6 +18,7 @@ const (
 
 	frameIdle = 180 * time.Millisecond
 	frameWalk = 110 * time.Millisecond
+	walkFPS   = 20
 	pxPerSec  = 75.0
 	idleMin   = 1400 * time.Millisecond
 	idleMax   = 2600 * time.Millisecond
@@ -53,7 +54,7 @@ func (m *Mascot) Active() bool {
 
 func (m *Mascot) SetActive(active bool) {
 	m.active = active
-} 
+}
 
 func (m *Mascot) advance(now time.Time, width float32) {
 	m.setWidth(width)
@@ -180,10 +181,29 @@ func (m *Mascot) advanceFrame() {
 	m.frame = (m.frame + 1) % count
 }
 
+// schedule asks for the next frame the duck needs. Walking moves every
+// frame, so it asks for the painter's animation frame rate. Idle only
+// changes when its two-frame loop advances, or when it starts walking, so
+// it asks for exactly that later frame instead of repainting 20 times a
+// second for no visible difference.
+func (m *Mascot) schedule(p *ui.Painter) {
+	if m.walking {
+		p.AnimationFrameRate(walkFPS)
+		return
+	}
+	next := frameIdle - m.frameAge
+	if m.idleLeft < next {
+		next = m.idleLeft
+	}
+	if next < time.Millisecond {
+		next = time.Millisecond
+	}
+	p.After(next)
+}
+
 func (m *Mascot) MascotView(c *ui.Context) {
 	// The animation advances in Draw, not in the view: painter frames
-	// (Painter.AnimationFrameRate) repaint without rebuilding or laying out
-	// the window, which keeps the duck at 20 fps for very little CPU.
+	// repaint without rebuilding or laying out the window.
 	reduce := c.Preferences().ReduceMotion
 	// Animate only while this window has the keyboard. The ducky is a
 	// decoration; a background tray window draws nothing and costs no CPU.
@@ -191,9 +211,6 @@ func (m *Mascot) MascotView(c *ui.Context) {
 	ui.Box(c).Height(76).Fill().Draw(func(p *ui.Painter, r ui.Rect) {
 		if m.sheet == nil {
 			return
-		}
-		if animate && m.active {
-			p.AnimationFrameRate(20)
 		}
 		col, row := 0, rowIdle
 		if animate {
@@ -203,6 +220,9 @@ func (m *Mascot) MascotView(c *ui.Context) {
 			if m.lastPaint.IsZero() || now.Sub(m.lastPaint) >= time.Millisecond {
 				m.advance(now, r.W)
 				m.lastPaint = now
+			}
+			if m.active {
+				m.schedule(p)
 			}
 			col, row = m.frame, m.row
 		} else {
