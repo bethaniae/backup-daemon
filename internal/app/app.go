@@ -5,11 +5,13 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"strings"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/bethaniae/backup-daemon/internal/app/components"
+	"github.com/bethaniae/backup-daemon/internal/app/lib"
+	"github.com/bethaniae/backup-daemon/internal/app/pages"
 	"github.com/bethaniae/backup-daemon/internal/config"
 	"github.com/bethaniae/backup-daemon/internal/notify"
 	"github.com/bethaniae/backup-daemon/internal/restic"
@@ -20,26 +22,12 @@ import (
 
 // services are the long-lived dependencies shared by the shell and pages.
 // They contain no per-screen state.
-type services struct {
-	store    *config.Store
-	restic   *restic.Service
-	sched    *scheduler.Scheduler
-	notifier notifier
-	secrets  secretStore
-	log      *slog.Logger
-	paths    config.Paths
-	resolver repositoryResolver
-	host     *uiHost
-	status   *appRuntime
-}
-
-func (s *services) config() config.Config { return s.store.Snapshot() }
 
 // App is the application shell. It wires the services, owns the window and
 // tray, routes navigation and coordinates scheduler events. Per-screen state
 // lives with the page that mutates it.
 type App struct {
-	*services
+	*lib.Services
 
 	tray *mygo.Tray
 	// trayPause is the Pause/Resume menu item.
@@ -47,24 +35,14 @@ type App struct {
 
 	quitting bool
 
-	nav      string
-	sources  *sourcesPage
-	backups  *backupsPage
-	settings *settingsPage
+	nav       string
+	dashboard *pages.DashboardPage
+	sources   *pages.SourcesPage
+	jobs      *pages.JobsPage
+	backups   *pages.BackupsPage
+	settings  *pages.SettingsPage
 
-	mascot *mascot
-}
-
-// notifier is the notification surface the app and scheduler need.
-type notifier interface {
-	Show(title, body string, isError bool)
-	SetEnabled(enabled bool)
-}
-
-// secretStore is the credential store surface the app needs.
-type secretStore interface {
-	config.SecretStore
-	Available() (ok bool, known bool, err error)
+	mascot *components.Mascot
 }
 
 // New loads config and wires the services.
@@ -85,18 +63,18 @@ func New(log *slog.Logger) (*App, error) {
 	svc := restic.New(cfg.Settings.ResticPath, store.Paths().ResticCache)
 
 	a := &App{
-		services: &services{
-			store: store, restic: svc, secrets: secretStore, log: log,
-			paths: store.Paths(), host: &uiHost{}, status: &appRuntime{},
+		Services: &lib.Services{
+			Store: store, Restic: svc, Secrets: secretStore, Log: log,
+			Paths: store.Paths(), Host: &lib.UiHost{}, Status: &lib.AppRuntime{},
 		},
 		nav: "dashboard",
 	}
-	a.resolver = repositoryResolver{store: store, secrets: secretStore}
-	a.notifier = notify.New(a.showWindow, log)
-	a.notifier.SetEnabled(cfg.Settings.NotificationsEnabled)
-	a.sched = scheduler.New(scheduler.Options{
-		Store: store, Runner: svc, Notifier: a.notifier,
-		Resolver: a.resolver.Resolve,
+	a.Resolver = lib.NewRepositoryResolver(store, secretStore)
+	a.Notifier = notify.New(a.showWindow, log)
+	a.Notifier.SetEnabled(cfg.Settings.NotificationsEnabled)
+	a.Sched = scheduler.New(scheduler.Options{
+		Store: store, Runner: svc, Notifier: a.Notifier,
+		Resolver: a.Resolver.Resolve,
 		Events: scheduler.Events{
 			Started:  a.onBackupStarted,
 			Progress: a.onBackupProgress,
@@ -105,11 +83,20 @@ func New(log *slog.Logger) (*App, error) {
 		},
 		Logger: log,
 	})
-	a.sources = newSourcesPage(a.services)
-	a.backups = newBackupsPage(a.services)
-	a.settings = newSettingsPage(a.services)
+
+	dashboardStore := pages.DashboardStore{
+		State:    a.Status.Snapshot,
+		SyncNow:  a.syncNow,
+		Navigate: a.navigate,
+		Warnings: store.Warnings,
+	}
+	a.dashboard = pages.NewDashboardPage(dashboardStore)
+	a.sources = pages.NewSourcesPage(a.Services)
+	a.jobs = pages.NewJobsPage(a.Services)
+	a.backups = pages.NewBackupsPage(a.Services)
+	a.settings = pages.NewSettingsPage(a.Services)
 	if sheet, err := ui.DecodeBitmap(resources.DuckySheet); err == nil {
-		a.mascot = newMascot(sheet)
+		a.mascot = components.NewMascot(sheet)
 	} else {
 		log.Warn("decode ducky spritesheet", "error", err)
 	}
@@ -118,66 +105,66 @@ func New(log *slog.Logger) (*App, error) {
 
 // Start begins background work. Call after the window and tray exist.
 func (a *App) Start() {
-	a.sched.Start(context.Background())
+	a.Sched.Start(context.Background())
 	a.syncAutostart()
 	go a.checkRestic()
 }
 
 // Stop shuts down the scheduler and its restic subprocesses.
 func (a *App) Stop() {
-	a.sched.Stop()
+	a.Sched.Stop()
 }
 
 // Paths expose the app-data locations (used by main's logging).
-func (a *App) Paths() config.Paths { return a.paths }
+func (a *App) Paths() config.Paths { return a.Store.Paths() }
 
 // StartHidden reports whether the window should start hidden.
 func (a *App) StartHidden() bool {
-	return a.config().Settings.StartHidden || mygo.App.WasOpenedAtLogin()
+	return a.Config().Settings.StartHidden || mygo.App.WasOpenedAtLogin()
 }
 
 func (a *App) redraw() {
-	a.host.Redraw()
+	a.Host.Redraw()
 }
 
 // uiUpdate marshals a UI mutation to the main thread. When no window exists
 // (headless view tests) it runs inline.
 func (a *App) uiUpdate(fn func()) {
-	a.host.Update(fn)
+	a.Host.Update(fn)
 }
 
 // --- scheduler events ----------------------------------------------------
 
 func (a *App) onBackupStarted(job config.Job) {
-	a.status.Started(job)
+	a.Status.Started(job)
 	if a.tray != nil {
 		a.tray.SetToolTip("Backing up: " + job.Name)
 	}
-	a.uiUpdate(func() { a.sources.backupStarted(job) })
+	a.uiUpdate(func() { a.jobs.BackupStarted(job) })
 	a.redraw()
 }
 
 func (a *App) onBackupProgress(job config.Job, p restic.Progress) {
-	if a.status.Progress(job, p) {
+	if a.Status.Progress(job, p) {
 		a.redraw()
 	}
 }
 
 func (a *App) onBackupFinished(entry scheduler.RunEntry) {
-	a.status.Finished(entry)
+	a.Status.Finished(entry)
 	if a.tray != nil {
 		a.tray.SetToolTip("Backup Manager")
 	}
 	a.uiUpdate(func() {
-		a.sources.backupFinished(entry)
+		a.jobs.BackupFinished(entry)
 		// The snapshots on the Backups page are now stale.
-		a.backups.invalidate()
+		a.backups.Invalidate()
 	})
 	a.redraw()
 }
 
 func (a *App) onBackupIdle(job config.Job) {
-	a.status.Idle()
+	a.Status.Idle()
 	if a.tray != nil {
 		a.tray.SetToolTip("Backup Manager")
 	}
@@ -187,39 +174,39 @@ func (a *App) onBackupIdle(job config.Job) {
 // --- restic plumbing -----------------------------------------------------
 
 func (a *App) checkRestic() {
-	version, err := a.restic.Version(context.Background())
-	a.status.ResticChecked(version, err)
+	version, err := a.Restic.Version(context.Background())
+	a.Status.ResticChecked(version, err)
 	a.redraw()
 }
 
 func (a *App) syncNow() {
-	cfg := a.config()
+	cfg := a.Config()
 	for _, job := range cfg.Jobs {
 		if !job.Enabled {
 			continue
 		}
-		if !a.sched.RunNow(job.ID) {
-			a.notifier.Show("Backup already running", fmt.Sprintf("'%s' is already running.", job.Name), true)
+		if !a.Sched.RunNow(job.ID) {
+			a.Notifier.Show("Backup already running", fmt.Sprintf("'%s' is already running.", job.Name), true)
 		}
 		return
 	}
-	a.notifier.Show("Nothing to sync", "Add a backup job on the Sources tab first.", true)
+	a.Notifier.Show("Nothing to sync", "Add a backup job on the Jobs tab first.", true)
 }
 
 func (a *App) syncAutostart() {
-	want := a.config().Settings.StartWithOS
+	want := a.Config().Settings.StartWithOS
 	if mygo.App.OpenAtLogin() == want {
 		return
 	}
 	if err := mygo.App.SetOpenAtLogin(want); err != nil {
-		a.log.Warn("set start at login", "enabled", want, "error", err)
+		a.Log.Warn("set start at login", "enabled", want, "error", err)
 	}
 }
 
 // --- tray / lifecycle helpers -------------------------------------------
 
 func (a *App) showWindow() {
-	win := a.host.Window()
+	win := a.Host.Window()
 	if win == nil {
 		return
 	}
@@ -245,16 +232,18 @@ func (a *App) openView(view string) {
 func (a *App) navigated() {
 	switch a.nav {
 	case "backups":
-		a.backups.ensure(a.config())
+		a.backups.Ensure(a.Config())
 	case "sources":
-		a.sources.ensure(a.config())
+		a.sources.Ensure(a.Config())
+	case "jobs":
+		a.jobs.Ensure(a.Config())
 	case "settings":
-		a.settings.ensure(a.config())
+		a.settings.Ensure(a.Config())
 	}
 }
 
 func (a *App) togglePause() {
-	paused := a.sched.TogglePause()
+	paused := a.Sched.TogglePause()
 	if a.trayPause != nil {
 		if paused {
 			a.trayPause.SetLabel("Resume schedule")
@@ -263,33 +252,7 @@ func (a *App) togglePause() {
 		}
 	}
 	if paused {
-		a.notifier.Show("Schedule paused", "Scheduled backups will not run until you resume.", false)
+		a.Notifier.Show("Schedule paused", "Scheduled backups will not run until you resume.", false)
 	}
 	a.redraw()
-}
-
-// isValidRepositoryLocation reports whether restic can be pointed at loc.
-func isValidRepositoryLocation(loc string) bool {
-	// restic accepts absolute and relative local paths as well as every
-	// scheme prefix. Only emptiness is clearly invalid.
-	return strings.TrimSpace(loc) != ""
-}
-
-func normalizeLocation(loc string) string {
-	loc = strings.TrimSpace(loc)
-	lower := strings.ToLower(loc)
-	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
-		return "rest:" + loc
-	}
-	return loc
-}
-
-func parseList(text string, sep string) []string {
-	var out []string
-	for _, part := range strings.Split(text, sep) {
-		if p := strings.TrimSpace(part); p != "" {
-			out = append(out, p)
-		}
-	}
-	return out
 }

@@ -119,9 +119,7 @@ func (s *Scheduler) Start(parent context.Context) {
 		return
 	}
 	s.ctx, s.cancel = context.WithCancel(parent)
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
+	s.wg.Go(func() {
 		s.tick(s.now())
 		ticker := time.NewTicker(s.interval)
 		defer ticker.Stop()
@@ -133,7 +131,7 @@ func (s *Scheduler) Start(parent context.Context) {
 				s.tick(s.now())
 			}
 		}
-	}()
+	})
 }
 
 // Stop interrupts running backups and stops the timer.

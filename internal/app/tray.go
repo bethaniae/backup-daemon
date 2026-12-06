@@ -8,7 +8,7 @@ import (
 
 func (a *App) createTray() {
 	pauseLabel := "Pause schedule"
-	if a.sched.Paused() {
+	if a.Sched.Paused() {
 		pauseLabel = "Resume schedule"
 	}
 	a.trayPause = &mygo.MenuItem{
@@ -34,7 +34,7 @@ func (a *App) createTray() {
 	if err != nil {
 		// Some Wayland compositors have no tray. The window becomes the
 		// primary surface, which is the same fallback the C# app used.
-		a.log.Warn("tray unavailable; continuing with the main window", "error", err)
+		a.Log.Warn("tray unavailable; continuing with the main window", "error", err)
 		a.tray = nil
 		return
 	}

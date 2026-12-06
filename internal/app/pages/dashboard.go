@@ -1,4 +1,4 @@
-package app
+package pages
 
 import (
 	"fmt"
@@ -7,6 +7,8 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"github.com/bethaniae/backup-daemon/internal/app/components"
+	"github.com/bethaniae/backup-daemon/internal/app/lib"
 	"github.com/bethaniae/backup-daemon/internal/config"
 	"github.com/bethaniae/backup-daemon/internal/scheduler"
 )
@@ -14,16 +16,42 @@ import (
 // schedulerRunEntry keeps dashboard code short.
 type schedulerRunEntry = scheduler.RunEntry
 
-func (a *App) dashboardView(c *ui.Context, cfg config.Config) {
+type DashboardStore struct {
+	State func() lib.RuntimeState
+	SyncNow func()
+	Navigate func(path string)
+	Warnings func() []string
+}
+
+func NewDashboardStore(state func() lib.RuntimeState, syncNow func(), navigate func(path string), warnings func() []string) DashboardStore {
+	return DashboardStore{
+		State: state,
+		SyncNow: syncNow,
+		Navigate: navigate,
+		Warnings: warnings,
+	}
+}
+
+type DashboardPage struct {
+	store DashboardStore
+}
+
+func NewDashboardPage(store DashboardStore) *DashboardPage {
+	return &DashboardPage{
+		store: store,
+	}
+}
+
+func (p *DashboardPage) View(c *ui.Context, cfg config.Config) {
 	t := c.Theme()
-	state := a.status.Snapshot()
+	state := p.store.State()
 	last := lastSuccessful(cfg)
 
 	ui.Scroll(c).Fill().Padding(20, 20).Children(func() {
 		ui.Column(c).Gap(14).Children(func() {
-			pageTitle(c, "Dashboard")
+			components.PageTitle(c, "Dashboard")
 
-			card(c, func() {
+			components.Card(c, func() {
 				ui.Column(c).Gap(8).Children(func() {
 					if state.Backing {
 						ui.Textf(c, "Backing up %s…", state.BackingJob).FontSize(15).Bold()
@@ -32,7 +60,7 @@ func (a *App) dashboardView(c *ui.Context, cfg config.Config) {
 							value = -1
 						}
 						ui.Progress(c, value).Label("Backup progress")
-						muted(c, state.Detail)
+						components.Muted(c, state.Detail)
 					} else {
 						status := state.Status
 						if status == "" {
@@ -41,12 +69,12 @@ func (a *App) dashboardView(c *ui.Context, cfg config.Config) {
 						ui.Text(c, status).FontSize(15)
 					}
 					if state.ResticMissing {
-						errorText(c, "⚠ restic binary not found. Set its path in Settings.")
+						components.ErrorText(c, "⚠ restic binary not found. Set its path in Settings.")
 					}
 					if last != nil {
-						muted(c, fmt.Sprintf("Last successful backup: %s (%s)", localTime(last.LastSuccessUTC.Time), last.Name))
+						components.Muted(c, fmt.Sprintf("Last successful backup: %s (%s)", lib.LocalTime(last.LastSuccessUTC.Time), last.Name))
 					} else {
-						muted(c, "No backups yet")
+						components.Muted(c, "No backups yet")
 					}
 				})
 			})
@@ -55,17 +83,17 @@ func (a *App) dashboardView(c *ui.Context, cfg config.Config) {
 				ui.PrimaryButton(c, "Sync new data now").
 					MinWidth(190).MinHeight(46).
 					Disabled(state.Backing).
-					OnClick(a.syncNow)
+					OnClick(p.store.SyncNow)
 				ui.Button(c, "Pull a copy from a backup").
 					MinWidth(190).MinHeight(46).
 					OnClick(func() {
-						a.navigate("backups")
+						p.store.Navigate("backups")
 					})
 			})
 
 			ui.Text(c, "Recent activity").FontSize(15).Bold()
 			if len(state.Recent) == 0 {
-				muted(c, "No runs yet. Use Sync new data now, or wait for a scheduled job.")
+				components.Muted(c, "No runs yet. Use Sync new data now, or wait for a scheduled job.")
 			} else {
 				runs := append([]runRow(nil), toRunRows(state.Recent)...)
 				sort.SliceStable(runs, func(i, j int) bool { return runs[i].At.After(runs[j].At) })
@@ -81,7 +109,7 @@ func (a *App) dashboardView(c *ui.Context, cfg config.Config) {
 					r := runs[row]
 					switch col {
 					case 0:
-						ui.Text(c, localTime(r.At)).SingleLine()
+						ui.Text(c, lib.LocalTime(r.At)).SingleLine()
 					case 1:
 						ui.Text(c, r.Job).SingleLine()
 					case 2:
@@ -94,18 +122,18 @@ func (a *App) dashboardView(c *ui.Context, cfg config.Config) {
 						}
 						ui.Text(c, text).TextColor(color).SingleLine()
 					case 4:
-						ui.Text(c, humanDuration(r.Duration)).SingleLine()
+						ui.Text(c, lib.HumanDuration(r.Duration)).SingleLine()
 					case 5:
-						ui.Text(c, humanBytes(r.BytesAdded)).SingleLine()
+						ui.Text(c, lib.HumanBytes(r.BytesAdded)).SingleLine()
 					}
 				}).Height(260)
 			}
 
-			for _, warning := range a.store.Warnings() {
-				errorText(c, warning)
+			for _, warning := range p.store.Warnings() {
+				components.ErrorText(c, warning)
 			}
 			if state.KeyringWarning != "" {
-				errorText(c, state.KeyringWarning)
+				components.ErrorText(c, state.KeyringWarning)
 			}
 		})
 	})

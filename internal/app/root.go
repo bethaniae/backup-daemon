@@ -8,7 +8,7 @@ import (
 
 func (a *App) rootView(c *ui.Context) {
 	t := c.Theme()
-	cfg := a.config()
+	cfg := a.Config()
 	ui.Row(c).Fill().AlignItems(ui.Stretch).Children(func() {
 		ui.Column(c).Width(220).Padding(14, 16).Gap(10).Background(t.Surface).Children(func() {
 			ui.Text(c, "Backup Manager").FontSize(18).Bold()
@@ -16,6 +16,7 @@ func (a *App) rootView(c *ui.Context) {
 			nav := ui.Sidebar(c, &a.nav, func() {
 				ui.SidebarItem(c, "dashboard", nil, "Dashboard")
 				ui.SidebarItem(c, "sources", nil, "Sources")
+				ui.SidebarItem(c, "jobs", nil, "Jobs")
 				ui.SidebarItem(c, "backups", nil, "Backups")
 				ui.SidebarItem(c, "settings", nil, "Settings")
 			}).Grow(1).Background(ui.Transparent)
@@ -24,11 +25,11 @@ func (a *App) rootView(c *ui.Context) {
 			}
 			ui.Spacer(c)
 			state := "Schedule active"
-			if a.sched.Paused() {
+			if a.Sched.Paused() {
 				state = "Schedule paused"
 			}
 			ui.Text(c, state).FontSize(11).TextColor(t.TextMuted)
-			if a.status.Snapshot().Backing {
+			if a.Status.Snapshot().Backing {
 				ui.Text(c, "Backing up…").FontSize(11).TextColor(t.Accent)
 			}
 		})
@@ -36,16 +37,18 @@ func (a *App) rootView(c *ui.Context) {
 		ui.Column(c).Grow(1).Children(func() {
 			switch a.nav {
 			case "sources":
-				a.sources.view(c, cfg)
+				a.sources.View(c, cfg)
+			case "jobs":
+				a.jobs.View(c, cfg)
 			case "backups":
-				a.backups.view(c, cfg)
+				a.backups.View(c, cfg)
 			case "settings":
-				a.settings.view(c, cfg)
+				a.settings.View(c, cfg)
 			default:
-				a.dashboardView(c, cfg)
+				a.dashboard.View(c, cfg)
 			}
 			if cfg.Settings.ActivateDucky && a.mascot != nil {
-				a.mascot.mascotView(c)
+				a.mascot.MascotView(c)
 			}
 		})
 	})

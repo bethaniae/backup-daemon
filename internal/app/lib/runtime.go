@@ -1,4 +1,4 @@
-package app
+package lib
 
 import (
 	"fmt"
@@ -15,7 +15,7 @@ import (
 // runtime holds the state written by scheduler goroutines and read by views.
 // It is the only app state that needs a mutex: everything else is touched on
 // MyGo's main thread, and config.Store guards its own snapshot.
-type appRuntime struct {
+type AppRuntime struct {
 	mu sync.Mutex
 
 	backing        bool
@@ -44,7 +44,7 @@ type RuntimeState struct {
 }
 
 // Started records that a job began.
-func (r *appRuntime) Started(job config.Job) {
+func (r *AppRuntime) Started(job config.Job) {
 	r.mu.Lock()
 	r.backing = true
 	r.backingJob = job.Name
@@ -54,7 +54,7 @@ func (r *appRuntime) Started(job config.Job) {
 }
 
 // Progress records a status event. It reports whether the snapshot changed.
-func (r *appRuntime) Progress(job config.Job, p restic.Progress) bool {
+func (r *AppRuntime) Progress(job config.Job, p restic.Progress) bool {
 	if p.MessageType != "status" {
 		return false
 	}
@@ -68,7 +68,7 @@ func (r *appRuntime) Progress(job config.Job, p restic.Progress) bool {
 }
 
 // Finished records a completed run.
-func (r *appRuntime) Finished(entry scheduler.RunEntry) {
+func (r *AppRuntime) Finished(entry scheduler.RunEntry) {
 	r.mu.Lock()
 	r.recent = append(r.recent, entry)
 	if len(r.recent) > 200 {
@@ -87,7 +87,7 @@ func (r *appRuntime) Finished(entry scheduler.RunEntry) {
 }
 
 // Idle records that no job is running.
-func (r *appRuntime) Idle() {
+func (r *AppRuntime) Idle() {
 	r.mu.Lock()
 	r.backing = false
 	r.backingJob = ""
@@ -97,7 +97,7 @@ func (r *appRuntime) Idle() {
 }
 
 // ResticChecked records the result of probing the restic binary.
-func (r *appRuntime) ResticChecked(version string, err error) {
+func (r *AppRuntime) ResticChecked(version string, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err != nil {
@@ -112,14 +112,14 @@ func (r *appRuntime) ResticChecked(version string, err error) {
 }
 
 // SetKeyringWarning records a credential-store warning for the dashboard.
-func (r *appRuntime) SetKeyringWarning(msg string) {
+func (r *AppRuntime) SetKeyringWarning(msg string) {
 	r.mu.Lock()
 	r.keyringWarning = msg
 	r.mu.Unlock()
 }
 
 // Snapshot returns a copy of the runtime state.
-func (r *appRuntime) Snapshot() RuntimeState {
+func (r *AppRuntime) Snapshot() RuntimeState {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return RuntimeState{
@@ -139,7 +139,7 @@ func (r *appRuntime) Snapshot() RuntimeState {
 func progressDetail(p restic.Progress) string {
 	var parts []string
 	if p.TotalFiles > 0 {
-		parts = append(parts, fmt.Sprintf("%s / %s files", humanCount(p.FilesDone), humanCount(p.TotalFiles)))
+		parts = append(parts, fmt.Sprintf("%s / %s files", HumanCount(p.FilesDone), HumanCount(p.TotalFiles)))
 	}
 	if p.CurrentFile != "" {
 		parts = append(parts, filepath.Base(p.CurrentFile))

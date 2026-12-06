@@ -1,4 +1,4 @@
-package app
+package lib
 
 import (
 	"errors"
@@ -14,6 +14,13 @@ var errMissingPassword = errors.New("enter the repository password")
 type repositoryResolver struct {
 	store   *config.Store
 	secrets secretStore
+}
+
+func NewRepositoryResolver(store *config.Store, secrets secretStore) repositoryResolver {
+	return repositoryResolver{
+		store: store,
+		secrets: secrets,
+	}
 }
 
 // Resolve fills in credentials for a saved repository.

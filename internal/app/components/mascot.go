@@ -1,4 +1,4 @@
-package app
+package components
 
 import (
 	"math/rand/v2"
@@ -24,7 +24,7 @@ const (
 )
 
 // mascot is the duck's state machine, translated from AnimatedMascot.
-type mascot struct {
+type Mascot struct {
 	sheet *ui.Bitmap
 
 	x, target, width  float32
@@ -42,12 +42,20 @@ type mascot struct {
 	active      bool
 }
 
-func newMascot(sheet *ui.Bitmap) *mascot {
+func NewMascot(sheet *ui.Bitmap) *Mascot {
 	sheet.Pixelated()
-	return &mascot{sheet: sheet, facing: 1, direction: 1}
+	return &Mascot{sheet: sheet, facing: 1, direction: 1}
 }
 
-func (m *mascot) advance(now time.Time, width float32) {
+func (m *Mascot) Active() bool {
+	return m.active
+}
+
+func (m *Mascot) SetActive(active bool) {
+	m.active = active
+} 
+
+func (m *Mascot) advance(now time.Time, width float32) {
 	m.setWidth(width)
 
 	if m.last.IsZero() {
@@ -89,7 +97,7 @@ func (m *mascot) advance(now time.Time, width float32) {
 	}
 }
 
-func (m *mascot) setWidth(width float32) {
+func (m *Mascot) setWidth(width float32) {
 	if width < charSize {
 		width = charSize
 	}
@@ -122,7 +130,7 @@ func (m *mascot) setWidth(width float32) {
 	}
 }
 
-func (m *mascot) startIdle() {
+func (m *Mascot) startIdle() {
 	m.row = rowIdle
 	m.walking = false
 	m.idleLeft = idleMin + time.Duration(rand.Float64()*float64(idleMax-idleMin))
@@ -130,7 +138,7 @@ func (m *mascot) startIdle() {
 	m.frameAge = 0
 }
 
-func (m *mascot) startWalking() {
+func (m *Mascot) startWalking() {
 	maxX := m.width - charSize
 	margin := float32(charSize) * 0.75
 	lo, hi := margin, maxX-margin
@@ -164,7 +172,7 @@ func (m *mascot) startWalking() {
 	m.frameAge = 0
 }
 
-func (m *mascot) advanceFrame() {
+func (m *Mascot) advanceFrame() {
 	count := framesIdle
 	if m.row == rowWalk {
 		count = framesWalk
@@ -172,7 +180,7 @@ func (m *mascot) advanceFrame() {
 	m.frame = (m.frame + 1) % count
 }
 
-func (m *mascot) mascotView(c *ui.Context) {
+func (m *Mascot) MascotView(c *ui.Context) {
 	// The animation advances in Draw, not in the view: painter frames
 	// (Painter.AnimationFrameRate) repaint without rebuilding or laying out
 	// the window, which keeps the duck at 20 fps for very little CPU.

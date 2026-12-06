@@ -55,7 +55,7 @@ func Run(log *slog.Logger) error {
 			mygo.App.Quit()
 			return
 		}
-		log.Info("backup manager starting", "version", version.Current(), "data_dir", a.paths.Dir)
+		log.Info("backup manager starting", "version", version.Current(), "data_dir", a.Paths().Dir)
 		a.createWindow()
 		a.createTray()
 		a.Start()
@@ -78,7 +78,7 @@ func (a *App) createWindow() {
 		Hidden:    a.StartHidden(),
 		Content:   ui.View(a.rootView),
 	})
-	a.host.win = win
+	a.Host.SetWindow(win)
 	win.OnClose(func(e *mygo.CloseEvent) {
 		if a.quitting {
 			return
@@ -93,17 +93,17 @@ func (a *App) createWindow() {
 		win.Hide()
 	})
 	if a.mascot != nil {
-		a.mascot.active = !a.StartHidden()
+		a.mascot.SetActive(!a.StartHidden())
 	}
 	win.OnFocus(func() {
 		if a.mascot != nil {
-			a.mascot.active = true
+			a.mascot.SetActive(true)
 		}
 		win.Invalidate()
 	})
 	win.OnBlur(func() {
 		if a.mascot != nil {
-			a.mascot.active = false
+			a.mascot.SetActive(false)
 		}
 	})
 

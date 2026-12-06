@@ -1,4 +1,4 @@
-package app
+package pages
 
 import (
 	"context"
@@ -8,14 +8,16 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"github.com/bethaniae/backup-daemon/internal/app/components"
+	"github.com/bethaniae/backup-daemon/internal/app/lib"
 	"github.com/bethaniae/backup-daemon/internal/config"
 	"github.com/bethaniae/backup-daemon/internal/restic"
 )
 
-// backupsPage owns the Backups screen: the selected repository, snapshot
+// BackupsPage owns the Backups screen: the selected repository, snapshot
 // list, contents list and restore state. All fields are main-thread-only.
-type backupsPage struct {
-	svc *services
+type BackupsPage struct {
+	svc *lib.Services
 
 	snapList, contentsList ui.ListState
 	snapSel, contentSel    int
@@ -33,24 +35,24 @@ type backupsPage struct {
 	status string
 }
 
-func newBackupsPage(svc *services) *backupsPage {
-	return &backupsPage{svc: svc, snapSel: -1, contentSel: -1}
+func NewBackupsPage(svc *lib.Services) *BackupsPage {
+	return &BackupsPage{svc: svc, snapSel: -1, contentSel: -1}
 }
 
-func (p *backupsPage) view(c *ui.Context, cfg config.Config) {
-	p.ensure(cfg)
+func (p *BackupsPage) View(c *ui.Context, cfg config.Config) {
+	p.Ensure(cfg)
 	repos := cfg.Repositories
 
 	ui.Column(c).Fill().Padding(20).Gap(10).Children(func() {
-		pageTitle(c, "Backups")
+		components.PageTitle(c, "Backups")
 
 		if len(repos) == 0 {
-			muted(c, "Add a source on the Sources tab first.")
+			components.Muted(c, "Add a source on the Sources tab first.")
 			return
 		}
 
 		ui.Row(c).Gap(10).Children(func() {
-			trigger := repoSelect(c, &p.repoID, repos)
+			trigger := components.RepoSelect(c, &p.repoID, repos)
 			trigger.Width(300)
 			if trigger.Changed() {
 				p.snapRepoLoaded = ""
@@ -58,7 +60,7 @@ func (p *backupsPage) view(c *ui.Context, cfg config.Config) {
 				p.snapSel = -1
 				p.contents = nil
 				p.contentsFor = ""
-				p.ensure(cfg)
+				p.Ensure(cfg)
 			}
 			ui.Button(c, "Pull a copy (restore)").
 				Disabled(p.snapBusy || p.snapSel < 0 || p.snapSel >= len(p.snapshots)).
@@ -66,13 +68,13 @@ func (p *backupsPage) view(c *ui.Context, cfg config.Config) {
 			ui.Button(c, "Refresh").Disabled(p.snapBusy).OnClick(func() {
 				p.snapRepoLoaded = ""
 				p.status = ""
-				p.ensure(cfg)
+				p.Ensure(cfg)
 			})
 			if p.snapBusy {
 				ui.Progress(c, -1).Width(120).Label("Loading")
 			}
 			if p.status != "" {
-				muted(c, p.status)
+				components.Muted(c, p.status)
 			}
 		})
 
@@ -80,7 +82,7 @@ func (p *backupsPage) view(c *ui.Context, cfg config.Config) {
 			ui.Column(c).Grow(2).Gap(6).Children(func() {
 				ui.Text(c, "Snapshots").Bold()
 				if len(p.snapshots) == 0 {
-					muted(c, "No backups yet.")
+					components.Muted(c, "No backups yet.")
 					return
 				}
 				cols := []ui.TableColumn{
@@ -96,23 +98,23 @@ func (p *backupsPage) view(c *ui.Context, cfg config.Config) {
 					s := p.snapshots[row]
 					switch col {
 					case 0:
-						ui.Text(c, localTime(s.Time)).SingleLine()
+						ui.Text(c, lib.LocalTime(s.Time)).SingleLine()
 					case 1:
 						id := s.ShortID
 						if id == "" {
-							id = shortID(s.ID)
+							id = lib.ShortID(s.ID)
 						}
 						ui.Text(c, id).SingleLine()
 					case 2:
 						ui.Text(c, s.Hostname).SingleLine()
 					case 3:
-						ui.Text(c, joinTags(s.Tags)).SingleLine()
+						ui.Text(c, lib.JoinTags(s.Tags)).SingleLine()
 					case 4:
 						var size int64
 						if s.Summary != nil {
 							size = s.Summary.TotalBytesProcessed
 						}
-						ui.Text(c, humanBytes(size)).SingleLine()
+						ui.Text(c, lib.HumanBytes(size)).SingleLine()
 					}
 				}).Grow(1).Changed() {
 					p.loadContents()
@@ -122,7 +124,7 @@ func (p *backupsPage) view(c *ui.Context, cfg config.Config) {
 			ui.Column(c).Grow(1).Gap(6).Children(func() {
 				ui.Text(c, "Contents").Bold()
 				if len(p.contents) == 0 {
-					muted(c, "Select a snapshot to list its files.")
+					components.Muted(c, "Select a snapshot to list its files.")
 					return
 				}
 				p.contentsList.Selected = &p.contentSel
@@ -134,11 +136,11 @@ func (p *backupsPage) view(c *ui.Context, cfg config.Config) {
 			})
 		})
 
-		muted(c, "Select a snapshot, then choose Pull a copy to restore it into a folder.")
+		components.Muted(c, "Select a snapshot, then choose Pull a copy to restore it into a folder.")
 	})
 }
 
-func (p *backupsPage) ensure(cfg config.Config) {
+func (p *BackupsPage) Ensure(cfg config.Config) {
 	if len(cfg.Repositories) == 0 {
 		p.repoID = ""
 		p.snapshots = nil
@@ -161,13 +163,13 @@ func (p *backupsPage) ensure(cfg config.Config) {
 	}
 }
 
-// invalidate marks the snapshot list stale, e.g. after a backup finished.
-func (p *backupsPage) invalidate() {
+// Invalidate marks the snapshot list stale, e.g. after a backup finished.
+func (p *BackupsPage) Invalidate() {
 	p.snapRepoLoaded = ""
 }
 
-func (p *backupsPage) loadSnapshots(repoID string) {
-	cfg := p.svc.config()
+func (p *BackupsPage) loadSnapshots(repoID string) {
+	cfg := p.svc.Config()
 	repo := cfg.FindRepository(repoID)
 	if repo == nil || p.snapLoading {
 		return
@@ -175,7 +177,7 @@ func (p *backupsPage) loadSnapshots(repoID string) {
 	p.snapLoading = true
 	p.snapBusy = true
 	p.status = "Loading backups…"
-	p.svc.host.Redraw()
+	p.svc.Host.Redraw()
 
 	repoCopy := *repo
 	go func() {
@@ -183,13 +185,13 @@ func (p *backupsPage) loadSnapshots(repoID string) {
 		defer cancel()
 		var snaps []restic.Snapshot
 		var err error
-		resolved, rerr := p.svc.resolver.Resolve(repoCopy)
+		resolved, rerr := p.svc.Resolver.Resolve(repoCopy)
 		if rerr != nil {
 			err = rerr
 		} else {
-			snaps, err = p.svc.restic.Snapshots(ctx, resolved)
+			snaps, err = p.svc.Restic.Snapshots(ctx, resolved)
 		}
-		p.svc.host.Update(func() {
+		p.svc.Host.Update(func() {
 			p.snapLoading = false
 			p.snapBusy = false
 			p.snapRepoLoaded = repoID
@@ -218,7 +220,7 @@ func (p *backupsPage) loadSnapshots(repoID string) {
 	}()
 }
 
-func (p *backupsPage) loadContents() {
+func (p *BackupsPage) loadContents() {
 	if p.snapSel < 0 || p.snapSel >= len(p.snapshots) || p.contentsLoading {
 		return
 	}
@@ -227,7 +229,7 @@ func (p *backupsPage) loadContents() {
 		return
 	}
 	repoID := p.repoID
-	cfg := p.svc.config()
+	cfg := p.svc.Config()
 	repo := cfg.FindRepository(repoID)
 	if repo == nil {
 		return
@@ -241,13 +243,13 @@ func (p *backupsPage) loadContents() {
 		defer cancel()
 		var files []string
 		var err error
-		resolved, rerr := p.svc.resolver.Resolve(repoCopy)
+		resolved, rerr := p.svc.Resolver.Resolve(repoCopy)
 		if rerr != nil {
 			err = rerr
 		} else {
-			files, err = p.svc.restic.ListContents(ctx, resolved, snap.ID)
+			files, err = p.svc.Restic.ListContents(ctx, resolved, snap.ID)
 		}
-		p.svc.host.Update(func() {
+		p.svc.Host.Update(func() {
 			p.contentsLoading = false
 			if err != nil {
 				p.status = "Could not list contents: " + err.Error()
@@ -262,14 +264,14 @@ func (p *backupsPage) loadContents() {
 	}()
 }
 
-func (p *backupsPage) restoreSelected() {
+func (p *BackupsPage) restoreSelected() {
 	if p.snapSel < 0 || p.snapSel >= len(p.snapshots) {
 		p.status = "Select a source and a backup."
 		return
 	}
 	snap := p.snapshots[p.snapSel]
 	repoID := p.repoID
-	cfg := p.svc.config()
+	cfg := p.svc.Config()
 	repo := cfg.FindRepository(repoID)
 	if repo == nil {
 		p.status = "Source not found."
@@ -282,26 +284,26 @@ func (p *backupsPage) restoreSelected() {
 	}
 
 	go func() {
-		target, err := p.svc.host.ChooseFolder("Choose where to copy the backup", initial)
+		target, err := p.svc.Host.ChooseFolder("Choose where to copy the backup", initial)
 		if err != nil {
-			p.svc.host.Update(func() { p.status = "Folder picker failed: " + err.Error() })
+			p.svc.Host.Update(func() { p.status = "Folder picker failed: " + err.Error() })
 			return
 		}
 		if target == "" {
 			return
 		}
-		p.svc.host.Update(func() {
+		p.svc.Host.Update(func() {
 			p.snapBusy = true
 			p.status = "Copying backup to " + target + "…"
 		})
 
-		resolved, rerr := p.svc.resolver.Resolve(repoCopy)
+		resolved, rerr := p.svc.Resolver.Resolve(repoCopy)
 		if rerr != nil {
 			err = rerr
 		} else {
-			err = p.svc.restic.Restore(context.Background(), resolved, snap.ID, target, nil)
+			err = p.svc.Restic.Restore(context.Background(), resolved, snap.ID, target, nil)
 		}
-		p.svc.host.Update(func() {
+		p.svc.Host.Update(func() {
 			p.snapBusy = false
 			if err != nil {
 				p.status = "Restore failed: " + err.Error()
@@ -312,9 +314,9 @@ func (p *backupsPage) restoreSelected() {
 		if err == nil {
 			id := snap.ShortID
 			if id == "" {
-				id = shortID(snap.ID)
+				id = lib.ShortID(snap.ID)
 			}
-			p.svc.notifier.Show("Copy complete", fmt.Sprintf("Restored backup %s to %s.", id, target), false)
+			p.svc.Notifier.Show("Copy complete", fmt.Sprintf("Restored backup %s to %s.", id, target), false)
 		}
 	}()
 }
