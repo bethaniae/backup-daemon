@@ -5,6 +5,8 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"github.com/bethaniae/backup-daemon/internal/app/lib"
+	"github.com/bethaniae/backup-daemon/internal/app/pages"
 	"github.com/bethaniae/backup-daemon/internal/config"
 	"github.com/bethaniae/backup-daemon/internal/restic"
 	"github.com/bethaniae/backup-daemon/internal/scheduler"
@@ -27,27 +29,47 @@ func testApp(t *testing.T) *App {
 		t.Fatal(err)
 	}
 	a := &App{
-		services: &services{
-			store:   store,
-			restic:  restic.New("restic", dir),
-			secrets: testSecrets{},
-			paths:   store.Paths(),
-			host:    &uiHost{},
-			status:  &appRuntime{},
+		Services: &lib.Services{
+			Store:   store,
+			Restic:  restic.New("restic", dir),
+			Secrets: testSecrets{},
+			Paths:   store.Paths(),
+			Host:    &lib.UiHost{},
+			Status:  &lib.AppRuntime{},
 		},
-		nav: "dashboard",
 	}
-	a.resolver = repositoryResolver{store: store, secrets: testSecrets{}}
-	a.sched = scheduler.New(scheduler.Options{Store: store})
-	a.sources = newSourcesPage(a.services)
-	a.backups = newBackupsPage(a.services)
-	a.settings = newSettingsPage(a.services)
+	a.initUI()
+	a.Resolver = lib.NewRepositoryResolver(store, testSecrets{})
+	a.Sched = scheduler.New(scheduler.Options{Store: store})
+	a.dashboard = pages.NewDashboardPage(pages.DashboardStore{
+		Status:   a.status,
+		Config:   a.Config,
+		SyncNow:  a.syncNow,
+		Navigate: a.navigate,
+		Warnings: store.Warnings,
+	})
+	a.sources = pages.NewSourcesPage(a.Services)
+	a.jobs = pages.NewJobsPage(a.Services)
+	a.backups = pages.NewBackupsPage(a.Services)
+	a.explorer = pages.NewExplorerPage(a.Services, a.sources.SelectedID)
+	a.settings = pages.NewSettingsPage(a.Services)
 	return a
+}
+
+func assertViewClean(t *testing.T, tt *ui.Tester) {
+	t.Helper()
+	if untracked := tt.Untracked(); len(untracked) > 0 {
+		t.Errorf("signals read once in a view body: %v", untracked)
+	}
+	if writes := tt.OwnedWrites(); len(writes) > 0 {
+		t.Errorf("signals written in a view body: %v", writes)
+	}
 }
 
 func TestDashboardRendersEmpty(t *testing.T) {
 	a := testApp(t)
-	tt := ui.NewTester(func(c *ui.Context) { a.dashboardView(c, a.config()) }, 700, 500)
+	tt := ui.NewTester(func() { a.dashboard.View() }, 700, 500)
+	assertViewClean(t, tt)
 	if !tt.HasText("Dashboard") {
 		t.Fatalf("missing title; texts: %q", tt.Texts())
 	}
@@ -61,19 +83,21 @@ func TestDashboardRendersEmpty(t *testing.T) {
 
 func TestDashboardRendersBackupState(t *testing.T) {
 	a := testApp(t)
-	a.status.mu.Lock()
-	a.status.backing = true
-	a.status.backingJob = "Daily Backup"
-	a.status.progress.PercentDone = 0.42
-	a.status.progress.TotalBytes = 100
-	a.status.progress.BytesDone = 42
-	a.status.progress.TotalFiles = 10
-	a.status.progress.FilesDone = 4
-	a.status.progress.CurrentFile = "/data/report.pdf"
-	a.status.progressSet = true
-	a.status.mu.Unlock()
+	job := config.Job{ID: "j1", Name: "Daily Backup"}
+	a.Status.Started(job)
+	a.Status.Progress(job, restic.Progress{
+		MessageType: "status",
+		PercentDone: 0.42,
+		TotalBytes:  100,
+		BytesDone:   42,
+		TotalFiles:  10,
+		FilesDone:   4,
+		CurrentFile: "/data/report.pdf",
+	})
+	a.publishStatus()
 
-	tt := ui.NewTester(func(c *ui.Context) { a.dashboardView(c, a.config()) }, 700, 500)
+	tt := ui.NewTester(func() { a.dashboard.View() }, 700, 500)
+	assertViewClean(t, tt)
 	if !tt.HasText("Backing up Daily Backup…") {
 		t.Errorf("missing progress title; texts: %q", tt.Texts())
 	}
@@ -84,34 +108,18 @@ func TestDashboardRendersBackupState(t *testing.T) {
 
 func TestSourcesRendersFixture(t *testing.T) {
 	a := testApp(t)
-	err := a.store.Update(func(c *config.Config) error {
+	err := a.Store.Update(func(c *config.Config) error {
 		c.Repositories = append(c.Repositories, config.Repository{
 			ID: "r1", Name: "My Source", LocalPath: "/data", Location: "rest:https://example.com/repo/",
-		})
-		c.Jobs = append(c.Jobs, config.Job{
-			ID: "j1", Name: "Daily Backup", RepositoryID: "r1",
-			Enabled: true, ScheduleTime: config.NewDayTime(8, 30),
 		})
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	tt := ui.NewTester(func(c *ui.Context) { a.sources.view(c, a.config()) }, 900, 650)
-	for _, want := range []string{"Sources", "My Source", "Daily Backup", "Source details", "Backup job"} {
-		if !tt.HasText(want) {
-			t.Errorf("missing %q; texts: %q", want, tt.Texts())
-		}
-	}
-}
-
-func TestSettingsRendersDefaults(t *testing.T) {
-	a := testApp(t)
-	// Avoid the asynchronous restic version probe in a headless test; the
-	// async path is exercised through Window.Update in the real app.
-	a.settings.editor = settingsEditor{Loaded: true, ResticPath: "restic", Notifications: true, ResticVersion: "restic 0.18.1"}
-	tt := ui.NewTester(func(c *ui.Context) { a.settings.view(c, a.config()) }, 800, 700)
-	for _, want := range []string{"Settings", "restic binary", "Show notifications", "Start Backup Manager when I log in", "Activate Ducky"} {
+	tt := ui.NewTester(func() { a.sources.View(a.Config()) }, 900, 650)
+	assertViewClean(t, tt)
+	for _, want := range []string{"Sources", "My Source", "Source details", "New source", "Password"} {
 		if !tt.HasText(want) {
 			t.Errorf("missing %q; texts: %q", want, tt.Texts())
 		}

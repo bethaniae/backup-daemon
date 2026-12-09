@@ -20,9 +20,6 @@ import (
 	"github.com/bethaniae/backup-daemon/resources"
 )
 
-// services are the long-lived dependencies shared by the shell and pages.
-// They contain no per-screen state.
-
 // App is the application shell. It wires the services, owns the window and
 // tray, routes navigation and coordinates scheduler events. Per-screen state
 // lives with the page that mutates it.
@@ -35,7 +32,13 @@ type App struct {
 
 	quitting bool
 
-	nav       string
+	// The shell's retained state. Views bind to these signals; handlers and
+	// scheduler events change them, and only what reads them updates.
+	nav       *ui.Signal[string]
+	status    *ui.Signal[lib.RuntimeState]
+	paused    *ui.Signal[bool]
+	configRev *ui.Signal[int]
+
 	dashboard *pages.DashboardPage
 	sources   *pages.SourcesPage
 	jobs      *pages.JobsPage
@@ -68,8 +71,8 @@ func New(log *slog.Logger) (*App, error) {
 			Store: store, Restic: svc, Secrets: secretStore, Log: log,
 			Paths: store.Paths(), Host: &lib.UiHost{}, Status: &lib.AppRuntime{},
 		},
-		nav: "dashboard",
 	}
+	a.initUI()
 	a.Resolver = lib.NewRepositoryResolver(store, secretStore)
 	a.Notifier = notify.New(a.showWindow, log)
 	a.Notifier.SetEnabled(cfg.Settings.NotificationsEnabled)
@@ -86,10 +89,12 @@ func New(log *slog.Logger) (*App, error) {
 	})
 
 	dashboardStore := pages.DashboardStore{
-		State:    a.Status.Snapshot,
-		SyncNow:  a.syncNow,
-		Navigate: a.navigate,
-		Warnings: store.Warnings,
+		Status:        a.status,
+		Config:        a.Config,
+		ConfigVersion: a.configRev,
+		SyncNow:       a.syncNow,
+		Navigate:      a.navigate,
+		Warnings:      store.Warnings,
 	}
 	a.dashboard = pages.NewDashboardPage(dashboardStore)
 	a.sources = pages.NewSourcesPage(a.Services)
@@ -102,7 +107,20 @@ func New(log *slog.Logger) (*App, error) {
 	} else {
 		log.Warn("decode ducky spritesheet", "error", err)
 	}
+	a.SetConfigChanged(func() {
+		a.configRev.Update(func(v int) int { return v + 1 })
+		a.status.Set(a.Status.Snapshot())
+	})
 	return a, nil
+}
+
+// initUI makes the shell's signals. It is separate so tests can build an
+// App literal without a config or a window.
+func (a *App) initUI() {
+	a.nav = ui.NewSignal("dashboard")
+	a.status = ui.NewSignalFunc(a.Status.Snapshot(), nil)
+	a.paused = ui.NewSignal(false)
+	a.configRev = ui.NewSignal(0)
 }
 
 // Start begins background work. Call after the window and tray exist.
@@ -125,14 +143,19 @@ func (a *App) StartHidden() bool {
 	return a.Config().Settings.StartHidden || mygo.App.WasOpenedAtLogin()
 }
 
-func (a *App) redraw() {
-	a.Host.Redraw()
-}
-
 // uiUpdate marshals a UI mutation to the main thread. When no window exists
 // (headless view tests) it runs inline.
 func (a *App) uiUpdate(fn func()) {
 	a.Host.Update(fn)
+}
+
+// publishStatus copies the runtime's snapshot into the status signal that
+// views read. Scheduler events run off the main thread, so this goes through
+// uiUpdate.
+func (a *App) publishStatus() {
+	a.uiUpdate(func() {
+		a.status.Set(a.Status.Snapshot())
+	})
 }
 
 // --- scheduler events ----------------------------------------------------
@@ -142,13 +165,15 @@ func (a *App) onBackupStarted(job config.Job) {
 	if a.tray != nil {
 		a.tray.SetToolTip("Backing up: " + job.Name)
 	}
-	a.uiUpdate(func() { a.jobs.BackupStarted(job) })
-	a.redraw()
+	a.uiUpdate(func() {
+		a.jobs.BackupStarted(job)
+		a.status.Set(a.Status.Snapshot())
+	})
 }
 
 func (a *App) onBackupProgress(job config.Job, p restic.Progress) {
 	if a.Status.Progress(job, p) {
-		a.redraw()
+		a.publishStatus()
 	}
 }
 
@@ -161,8 +186,9 @@ func (a *App) onBackupFinished(entry scheduler.RunEntry) {
 		a.jobs.BackupFinished(entry)
 		// The snapshots on the Backups page are now stale.
 		a.backups.Invalidate()
+		a.configRev.Update(func(v int) int { return v + 1 })
+		a.status.Set(a.Status.Snapshot())
 	})
-	a.redraw()
 }
 
 func (a *App) onBackupIdle(job config.Job) {
@@ -170,7 +196,7 @@ func (a *App) onBackupIdle(job config.Job) {
 	if a.tray != nil {
 		a.tray.SetToolTip("Backup Manager")
 	}
-	a.redraw()
+	a.publishStatus()
 }
 
 // --- restic plumbing -----------------------------------------------------
@@ -178,7 +204,7 @@ func (a *App) onBackupIdle(job config.Job) {
 func (a *App) checkRestic() {
 	version, err := a.Restic.Version(context.Background())
 	a.Status.ResticChecked(version, err)
-	a.redraw()
+	a.publishStatus()
 }
 
 func (a *App) syncNow() {
@@ -221,33 +247,17 @@ func (a *App) showWindow() {
 
 // navigate switches pages without showing the window.
 func (a *App) navigate(view string) {
-	a.nav = view
-	a.navigated()
+	a.nav.Set(view)
 }
 
 func (a *App) openView(view string) {
 	a.navigate(view)
 	a.showWindow()
-	a.redraw()
-}
-
-func (a *App) navigated() {
-	switch a.nav {
-	case "backups":
-		a.backups.Ensure(a.Config())
-	case "sources":
-		a.sources.Ensure(a.Config())
-	case "jobs":
-		a.jobs.Ensure(a.Config())
-	case "explorer":
-		a.explorer.Ensure(a.Config())
-	case "settings":
-		a.settings.Ensure(a.Config())
-	}
 }
 
 func (a *App) togglePause() {
 	paused := a.Sched.TogglePause()
+	a.paused.Set(paused)
 	if a.trayPause != nil {
 		if paused {
 			a.trayPause.SetLabel("Resume schedule")
@@ -258,5 +268,4 @@ func (a *App) togglePause() {
 	if paused {
 		a.Notifier.Show("Schedule paused", "Scheduled backups will not run until you resume.", false)
 	}
-	a.redraw()
 }

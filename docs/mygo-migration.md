@@ -28,15 +28,22 @@ The Go app, packaging, and CI are in place. The C#/Avalonia source and the old
 
 Known implementation notes and deviations:
 
-- MyGo is pinned to **v0.10.0**; the API sketches in this plan were adjusted to
-  the real v0.10 API (for example `Content: ui.View(...)`, `mygo.NewTray`,
-  `Window.Update`, and `ui.SelectBase`).
+- MyGo is pinned to **v1.0.0-beta.7**, whose native UI is retained and
+  signal-based: a view runs once, state lives in signals, and only properties
+  bound to a changed signal update (or a small `ui.Dynamic` remounts the part
+  whose structure changed). The pre-1.0 sketches in this plan were migrated with
+  `go tool mygo migrate-ui` and then adjusted by hand; `go tool mygo vet` guards
+  the model in CI.
 - Native views live in `internal/app` rather than `internal/ui`. Each screen
-  owns its editor and list state in a page controller (`sourcesPage`,
-  `backupsPage`, `settingsPage`); `App` is the composition root and only keeps
-  window, tray, navigation and scheduler coordination. This avoids plumbing an
-  app interface through a separate package while keeping per-screen state
-  separate.
+  owns its editor and list state in signals on a page controller
+  (`SourcesPage`, `JobsPage`, `BackupsPage`, `ExplorerPage`, `SettingsPage`);
+  `App` is the composition root and keeps the window, tray, navigation signal,
+  runtime status and config revision. Long work runs in goroutines and posts its
+  updates through `Window.Update`.
+- Style bundles live in `internal/app/styles`, the single cheatsheet for layout,
+  text, controls, rows and panels. Pages and components apply them with
+  `.Style(styles.Page)`, `.Style(styles.SelectTrigger)` and so on; a one-off
+  tweak stays at the call site and composes after the bundle.
 - On Linux the app sets `MYGO_GPU=0` by default to keep idle RSS near 50 MB
   (OpenGL loads ~50 MB of Mesa/LLVM shared mappings). `MYGO_GPU=1` opts back in.
   The ducky pauses when the window is not focused.
@@ -253,10 +260,8 @@ state without synchronization, and must marshal redraws through `win.Update`.
 
 ### Versions
 
-- Go **1.27+** (MyGo requirement; the current machine has 1.26.4 and must be
-  upgraded).
-- MyGo pinned to **v0.10.x** at the time of implementation. Do not use a floating
-  `latest` in `go.mod`.
+- Go **1.27.3+** (MyGo requirement).
+- MyGo pinned to **v1.0.0-beta.7**. Do not use a floating `latest` in `go.mod`.
 - `restic` remains an external dependency, as today.
 
 ### Scaffold
@@ -265,7 +270,7 @@ state without synchronization, and must marshal redraws through `win.Update`.
 cd desktop
 mygo init -template native .
 # or copy the structure from the MyGo counter-native/gallery examples
-go get github.com/egoist/mygo@v0.10.0
+go get github.com/egoist/mygo@v1.0.0-beta.7
 ```
 
 Confirm the generated `go.mod` includes the `mygo` tool directive so
@@ -668,7 +673,7 @@ Keep `Location` as the source of truth. Infer the backend from its prefix:
 | Prefix | Backend | Credentials |
 |---|---|---|
 | `rest:` | rest-server | `RESTIC_REST_USERNAME`, `RESTIC_REST_PASSWORD`, optional `--cacert` |
-| `sftp:` | SSH | User's `~/.ssh`; no in-app host-key management |
+| `sftp:` | SSH | User's `~/.ssh`; host keys ignored, no in-app host-key management |
 | `s3:` | S3-compatible | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, region |
 | `rclone:` | rclone | rclone config/env |
 
@@ -680,11 +685,13 @@ Add only these fields for now:
 The REST password lives in the keyring. An S3 credentials UI can come later;
 environment pass-through is enough for v1.
 
-For legacy `sftp:` locations, pass `-o sftp.args=-oBatchMode=yes` so a scheduled
-run fails fast instead of hanging on a password or passphrase prompt. Do **not**
-pass `StrictHostKeyChecking=accept-new`; the user must already have the host in
-`~/.ssh/known_hosts`. This keeps old configs working without reintroducing
-in-app host-key management.
+For legacy `sftp:` locations, pass `-o sftp.args=...` with `BatchMode=yes` so a
+scheduled run fails fast instead of hanging on a password or passphrase prompt.
+Host keys are ignored outright (`StrictHostKeyChecking=no`, known-hosts files
+pointed at the null device) and connections fail fast (`ConnectTimeout`,
+`ConnectionAttempts`, server-alive probes): both ends are the user's own
+machines, the address may change, and nothing may prompt. This keeps old
+configs working without reintroducing in-app host-key management.
 
 ### 7.2 Restic wrapper
 
@@ -1061,7 +1068,7 @@ Measure after first frame and after 5 minutes:
 
 | ID | Risk | Impact | Mitigation |
 |---|---|---|---|
-| R1 | MyGo is 0.x and APIs may change | Medium | Pin v0.10.x, vendor if needed, keep UI wrappers thin, upgrade deliberately |
+| R1 | MyGo 1.0 is still beta and APIs may change | Medium | Pin v1.0.0-beta.7, keep UI wrappers thin, upgrade deliberately with `migrate-ui` and `mygo vet` |
 | R2 | Windows notifications are balloons, not Action Center toasts | Medium | Verify in Phase 0; if unacceptable, add a Windows-specific toast implementation |
 | R3 | Linux tray requires `libayatana-appindicator3` and a GNOME extension | Medium | Declare package deps; fallback to showing the window; document |
 | R4 | Native UI lacks a widget or behavior | Low–Medium | Use MyGo custom widgets or simplify the layout; do not block on pixel parity |

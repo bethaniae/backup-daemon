@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
+
+	"github.com/bethaniae/backup-daemon/internal/app/styles"
 )
 
 const (
@@ -198,17 +200,17 @@ func (m *Mascot) schedule(p *ui.Painter) {
 	if next < time.Millisecond {
 		next = time.Millisecond
 	}
-	p.After(next)
+	p.RepaintAfter(next)
 }
 
-func (m *Mascot) MascotView(c *ui.Context) {
+func (m *Mascot) MascotView() {
 	// The animation advances in Draw, not in the view: painter frames
 	// repaint without rebuilding or laying out the window.
-	reduce := c.Preferences().ReduceMotion
+	reduce := ui.Untrack(func() bool { return ui.Current().Preferences().ReduceMotion })
 	// Animate only while this window has the keyboard. The ducky is a
 	// decoration; a background tray window draws nothing and costs no CPU.
 	animate := !reduce
-	ui.Box(c).Height(76).Fill().Draw(func(p *ui.Painter, r ui.Rect) {
+	ui.Box().Style(styles.Mascot).Draw(func(p *ui.Painter, r ui.Rect) {
 		if m.sheet == nil {
 			return
 		}

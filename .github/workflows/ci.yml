@@ -2,14 +2,28 @@ name: CI
 
 on:
   push:
+    branches:
+      - '**'
   pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -18,19 +32,65 @@ jobs:
           cache-dependency-path: go.sum
       - name: Vet
         run: go vet ./...
+      - name: Vet native UI
+        run: go tool mygo vet .
       - name: Test
         run: go test ./...
       - name: Test with the race detector
+        if: runner.os == 'Linux'
         run: go test -race ./...
-      - name: Build Windows
-        run: GOOS=windows GOARCH=amd64 go build ./...
-      - name: Build Linux arm64
-        run: GOOS=linux GOARCH=arm64 go build ./...
-      - name: Build Linux packages
-        run: go tool mygo build -platform linux/amd64
+      - name: Cross-compile other targets
+        if: runner.os == 'Linux'
+        run: |
+          GOOS=windows GOARCH=amd64 go build ./...
+          GOOS=windows GOARCH=arm64 go build ./...
+          GOOS=linux GOARCH=arm64 go build ./...
+
+  package:
+    name: Package Linux and Windows
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Install packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y jq nsis
+      - name: Build Linux and Windows artifacts
+        run: go tool mygo build -platform linux/amd64,windows/amd64
+      - name: Verify artifacts
+        run: |
+          set -eu
+          want="$(jq -r .version mygo.json)"
+          got="$(./build/linux-amd64/backup-manager --version)"
+          test "$got" = "$want"
+          for f in build/linux-amd64/*.deb build/linux-amd64/*.rpm build/linux-amd64/*.tar.gz; do
+            test -f "$f"
+          done
+          test -f build/linux-amd64/PKGBUILD
+          test -f build/linux-amd64/install.sh
+          test -f "build/windows-amd64/Backup Manager.exe"
+          for f in build/windows-amd64/*-setup-*.exe; do
+            test -f "$f"
+          done
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: |
+            build/linux-amd64/
+            build/windows-amd64/
+          if-no-files-found: error
+          retention-days: 7
 
   integration:
+    name: Integration tests (restic)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     services:
       rest-server:
         image: restic/rest-server:latest

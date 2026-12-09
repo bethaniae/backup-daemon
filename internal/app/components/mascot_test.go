@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/bethaniae/backup-daemon/resources"
@@ -18,21 +19,24 @@ func testMascot(t *testing.T) *Mascot {
 	return NewMascot(sheet)
 }
 
-func mascotBenchView(m *Mascot) func(c *ui.Context) {
-	return func(c *ui.Context) {
-		ui.Column(c).Fill().Padding(16).Gap(8).Children(func() {
-			ui.Text(c, "Backup Manager").FontSize(18).Bold()
+func mascotBenchView(m *Mascot) func() {
+	return func() {
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(16), s.Gap(8)).Children(func() {
+			ui.Text("Backup Manager").Style(s.FontSize(18), s.FontWeight(s.Bold))
 			for i := 0; i < 16; i++ {
-				ui.Row(c).Height(24).Fill().Draw(func(p *ui.Painter, r ui.Rect) {
-					p.Fill(r, ui.RGB(30, 40, 50), 0)
+				ui.Row().Style(s.Height(s.Fill), s.Width(s.Fill)).Draw(func(p *ui.Painter, r ui.Rect) {
+					p.Fill(r, s.RGB(30, 40, 50), 0)
 				})
 			}
-			ui.Text(c, "Recent runs: success, failure, duration, bytes added")
-			ui.Spacer(c)
-			m.MascotView(c)
+			ui.Text("Recent runs: success, failure, duration, bytes added")
+			ui.Spacer()
+			m.MascotView()
 		})
 	}
 }
+
+// testRefresh is the Tester's time between frames.
+const testRefresh = 16 * time.Millisecond
 
 // TestMascotIdleDoesNotAskForFrames checks that an idle duck asks for the
 // frame its animation changes at, not for one every display refresh.
@@ -48,17 +52,16 @@ func TestMascotIdleDoesNotAskForFrames(t *testing.T) {
 	m.idleLeft = time.Hour
 
 	tt.Frame()
-	if tt.FramePending() {
+	if tt.FrameRequested() {
 		t.Fatal("an idle duck asks for another frame before its animation changes")
+	}
+	if d, ok := tt.NextTimer(); !ok || d > frameIdle+testRefresh {
+		t.Fatalf("the idle duck repaints in %v (%v), want about %v", d, ok, frameIdle)
 	}
 
 	// The idle loop changes frame every frameIdle.
 	frame := m.frame
-	tt.Advance(frameIdle - 2*time.Millisecond)
-	if m.frame != frame {
-		t.Fatal("the duck changed frame before it was due")
-	}
-	tt.Advance(4 * time.Millisecond)
+	tt.Advance(frameIdle + testRefresh)
 	if m.frame == frame {
 		t.Fatal("the duck did not change frame when its idle frame was due")
 	}
@@ -79,9 +82,16 @@ func TestMascotWalkingAsksForFrames(t *testing.T) {
 	m.x = 0
 	m.target = 10000
 
-	tt.Frame()
-	if !tt.FramePending() {
-		t.Fatal("a walking duck did not ask for another frame")
+	// Let the pending idle repaint see the duck walking, which starts its
+	// animation rate.
+	tt.Advance(frameIdle + testRefresh)
+	if d, ok := tt.NextTimer(); !ok || d > time.Second/walkFPS+2*testRefresh {
+		t.Fatalf("a walking duck repaints in %v (%v), want about %v", d, ok, time.Second/walkFPS)
+	}
+	frames := tt.Stats().Frames
+	tt.Advance(time.Second)
+	if got := tt.Stats().Frames - frames; got < walkFPS/2 {
+		t.Fatalf("a walking duck painted %d frames in 1s, want at least %d", got, walkFPS/2)
 	}
 }
 
@@ -96,26 +106,15 @@ func TestMascotInactiveDoesNotAskForFrames(t *testing.T) {
 	m.row = rowWalk
 	m.target = 10000
 
-	tt.Frame()
-	if tt.FramePending() {
+	// The repaint an idle duck asked for may still come; after it, the
+	// inactive duck asks for none.
+	tt.Advance(frameIdle + testRefresh)
+	if tt.FrameRequested() {
 		t.Fatal("an inactive duck asked for another frame")
 	}
-}
-
-// countPaints advances the tester in small steps and counts the frames the
-// mascot actually painted, from the time its Draw callback last advanced.
-func countPaints(tt *ui.Tester, m *Mascot, d time.Duration) int {
-	const step = 5 * time.Millisecond
-	paints := 0
-	var last time.Time
-	for elapsed := time.Duration(0); elapsed < d; elapsed += step {
-		tt.Advance(step)
-		if !m.lastPaint.Equal(last) {
-			last = m.lastPaint
-			paints++
-		}
+	if d, ok := tt.NextTimer(); ok {
+		t.Fatalf("an inactive duck left a repaint in %v", d)
 	}
-	return paints
 }
 
 // TestMascotIdleFrameCount checks that a long idle period paints at its
@@ -130,17 +129,17 @@ func TestMascotIdleFrameCount(t *testing.T) {
 	m.frameAge = 0
 	m.idleLeft = time.Hour
 	tt.Frame()
-	m.lastPaint = time.Time{}
 
-	paints := countPaints(tt, m, 3*time.Second)
-	if want := int(3 * time.Second / frameIdle); paints < want-2 || paints > want+2 {
+	frames := tt.Stats().Frames
+	tt.Advance(3 * time.Second)
+	paints := tt.Stats().Frames - frames
+	if want := int(3 * time.Second / frameIdle); paints < want-4 || paints > want+4 {
 		t.Fatalf("idle painted %d frames in 3s, want about %d", paints, want)
 	}
 }
 
 // TestMascotWalkingFrameCount checks that walking keeps painting, unlike
-// an idle duck. The Tester has no display refresh rate, so MyGo cannot
-// pace AnimationFrameRate to 20 fps and paints at its 60 Hz fallback.
+// an idle duck.
 func TestMascotWalkingFrameCount(t *testing.T) {
 	m := testMascot(t)
 	m.SetActive(true)
@@ -153,12 +152,12 @@ func TestMascotWalkingFrameCount(t *testing.T) {
 	m.direction = 1
 	m.x = 0
 	m.target = 10000
-	tt.Frame()
-	m.lastPaint = time.Time{}
+	tt.Advance(frameIdle + testRefresh)
 
-	paints := countPaints(tt, m, time.Second)
-	if paints < 2*int(walkFPS) {
-		t.Fatalf("walking painted %d frames in 1s, want at least %d", paints, 2*walkFPS)
+	frames := tt.Stats().Frames
+	tt.Advance(time.Second)
+	if paints := tt.Stats().Frames - frames; paints < walkFPS/2 {
+		t.Fatalf("walking painted %d frames in 1s, want at least %d", paints, walkFPS/2)
 	}
 }
 

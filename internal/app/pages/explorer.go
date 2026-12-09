@@ -14,6 +14,7 @@ import (
 
 	"github.com/bethaniae/backup-daemon/internal/app/components"
 	"github.com/bethaniae/backup-daemon/internal/app/lib"
+	"github.com/bethaniae/backup-daemon/internal/app/styles"
 	"github.com/bethaniae/backup-daemon/internal/config"
 	"github.com/bethaniae/backup-daemon/internal/restic"
 )
@@ -33,16 +34,17 @@ type explorerItem struct {
 // All fields are main-thread-only.
 type ExplorerPage struct {
 	svc *lib.Services
+	pageState
 	// defaultSource reports the source chosen on the Sources page, used
 	// when the explorer opens on one for the first time.
 	defaultSource func(config.Config) string
 
-	repoID       string
-	repoPinned   bool   // the user chose a source here, rather than following Sources
-	followedRepo string // the Sources choice last followed here
+	repoID     *ui.Signal[string]
+	repoPinned bool   // the user chose a source here, rather than following Sources
+	followed   string // the Sources choice last followed here
 
 	snapshots []restic.Snapshot
-	snapID    string
+	snapID    *ui.Signal[string]
 	snapRepo  string
 	snapLoad  bool
 	snapOK    bool
@@ -51,75 +53,89 @@ type ExplorerPage struct {
 	tree        map[string]map[string]explorerItem
 	rootName    string
 	cwd         string
-	fileList    ui.ListState
-	fileSel     int
+	fileSel     *ui.Signal[string]
 	entriesFor  string
 	entriesLoad bool
 	entriesGen  int
 
 	downloading bool
-	status      string
+	status      *ui.Signal[string]
 }
 
 func NewExplorerPage(svc *lib.Services, defaultSource func(config.Config) string) *ExplorerPage {
-	return &ExplorerPage{svc: svc, defaultSource: defaultSource, fileSel: -1}
+	return &ExplorerPage{
+		svc: svc, pageState: newPageState(), defaultSource: defaultSource,
+		repoID:  newSignal(""),
+		snapID:  newSignal(""),
+		fileSel: newSignal(""),
+		status:  newSignal(""),
+	}
 }
 
-func (p *ExplorerPage) View(c *ui.Context, cfg config.Config) {
-	p.Ensure(cfg)
+func (p *ExplorerPage) View(cfg config.Config) {
+	ensureOnMount(func() { p.Ensure(cfg) })
 
-	ui.Column(c).Fill().Padding(20).Gap(10).Children(func() {
-		components.PageTitle(c, "Explorer")
-
-		if len(cfg.Repositories) == 0 {
-			components.Muted(c, "Add a source on the Sources tab first.")
+	ui.Watch(func() string { return p.repoID.Get() }, func(id, prev string) {
+		if id == "" || id == prev || p.snapRepo == id {
 			return
 		}
-
-		ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
-			trigger := components.RepoSelect(c, &p.repoID, cfg.Repositories)
-			trigger.Width(260)
-			if trigger.Changed() {
-				p.repoPinned = true
-				if p.snapRepo != p.repoID {
-					p.clearSnapshots()
-					p.loadSnapshots(p.repoID)
-				}
-			}
-
-			snapTrigger := p.snapshotPicker(c)
-			snapTrigger.Width(260).Disabled(p.snapLoad || len(p.snapshots) == 0)
-			if snapTrigger.Changed() && p.entriesFor != p.snapID {
-				p.resetTree()
-				p.entriesLoad = false
-				p.entriesGen++
-				p.loadEntries(cfg)
-			}
-
-			ui.Button(c, "Refresh").
-				Disabled(p.snapLoad || p.entriesLoad || p.downloading).
-				OnClick(func() { p.refresh(cfg) })
-
-			if p.snapLoad || p.entriesLoad || p.downloading {
-				ui.Progress(c, -1).Width(120).Label("Working")
-			}
-		})
-
-		if p.status != "" {
-			components.Muted(c, p.status)
+		if prev != "" {
+			p.repoPinned = true
 		}
+		p.clearSnapshots()
+		p.loadSnapshots(id)
+		p.bump()
+	})
+	ui.Watch(func() string { return p.snapID.Get() }, func(id, prev string) {
+		if id == "" || id == prev || p.entriesFor == id || p.entriesLoad {
+			return
+		}
+		p.resetTree()
+		p.loadEntries(p.svc.Config())
+		p.bump()
+	})
 
-		p.filesView(c, cfg)
+	p.content(func() {
+		repos := cfg.Repositories
+		ui.Column().Style(styles.Page).Children(func() {
+			components.PageTitle("Explorer")
+
+			if len(repos) == 0 {
+				components.Muted("Add a source on the Sources tab first.")
+				return
+			}
+
+			ui.Row().Style(styles.Toolbar).Children(func() {
+				components.RepoSelect(p.repoID, repos).Style(styles.RepoNarrow)
+
+				p.snapshotPicker()
+
+				ui.Button("Refresh").
+					Disabled(func() bool { return p.snapLoad || p.entriesLoad || p.downloading }).
+					OnClick(func() { p.refresh(p.svc.Config()) })
+
+				ui.Show(func() bool { return p.snapLoad || p.entriesLoad || p.downloading }, func() {
+					ui.ProgressBar(-1).Label("Working").Style(styles.ProgressSmall)
+				})
+			})
+
+			ui.Show(func() bool { return p.status.Get() != "" }, func() {
+				ui.Text(p.status).Style(styles.Status)
+			})
+
+			p.filesView()
+		})
 	})
 }
 
 // --- loading -------------------------------------------------------------
 
 func (p *ExplorerPage) Ensure(cfg config.Config) {
-	if len(cfg.Repositories) == 0 {
-		p.repoID = ""
+	repos := cfg.Repositories
+	if len(repos) == 0 {
+		p.repoID.Set("")
 		p.repoPinned = false
-		p.followedRepo = ""
+		p.followed = ""
 		p.clearSnapshots()
 		return
 	}
@@ -127,37 +143,38 @@ func (p *ExplorerPage) Ensure(cfg config.Config) {
 	// Follow the source chosen on the Sources page until the user picks
 	// another one here.
 	if !p.repoPinned && p.defaultSource != nil {
-		if id := p.defaultSource(cfg); id != "" && id != p.followedRepo && cfg.FindRepository(id) != nil {
-			p.followedRepo = id
-			if id != p.repoID {
-				p.repoID = id
+		if id := p.defaultSource(cfg); id != "" && id != p.followed && cfg.FindRepository(id) != nil {
+			p.followed = id
+			if id != p.repoID.Get() {
+				p.repoID.Set(id)
 				p.clearSnapshots()
 			}
 		}
 	}
 
-	if p.repoID == "" || cfg.FindRepository(p.repoID) == nil {
-		p.repoID = ""
-		p.repoPinned = false
+	id := p.repoID.Get()
+	if id == "" || cfg.FindRepository(id) == nil {
 		if p.defaultSource != nil {
-			p.repoID = p.defaultSource(cfg)
+			id = p.defaultSource(cfg)
 		}
-		if cfg.FindRepository(p.repoID) == nil {
-			p.repoID = cfg.Repositories[0].ID
+		if cfg.FindRepository(id) == nil {
+			id = repos[0].ID
 		}
+		p.repoPinned = false
+		p.repoID.Set(id)
 		p.clearSnapshots()
-	} else if p.snapRepo != "" && p.snapRepo != p.repoID {
+	} else if p.snapRepo != "" && p.snapRepo != id {
 		p.clearSnapshots()
 	}
 
-	if p.snapRepo != p.repoID && !p.snapLoad {
-		p.loadSnapshots(p.repoID)
+	if p.snapRepo != id && !p.snapLoad {
+		p.loadSnapshots(id)
 	}
 }
 
 func (p *ExplorerPage) clearSnapshots() {
 	p.snapshots = nil
-	p.snapID = ""
+	p.snapID.Set("")
 	p.snapRepo = ""
 	p.snapLoad = false
 	p.snapOK = false
@@ -166,15 +183,14 @@ func (p *ExplorerPage) clearSnapshots() {
 	p.entriesFor = ""
 	p.entriesLoad = false
 	p.entriesGen++
-	p.status = ""
+	p.status.Set("")
 }
 
 func (p *ExplorerPage) resetTree() {
 	p.tree = nil
 	p.rootName = ""
 	p.cwd = ""
-	p.fileList = ui.ListState{}
-	p.fileSel = -1
+	p.fileSel.Set("")
 }
 
 func (p *ExplorerPage) loadSnapshots(repoID string) {
@@ -188,8 +204,8 @@ func (p *ExplorerPage) loadSnapshots(repoID string) {
 	p.snapRepo = repoID
 	p.snapGen++
 	gen := p.snapGen
-	p.status = "Loading backups…"
-	p.svc.Host.Redraw()
+	p.status.Set("Loading backups…")
+	p.bump()
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -210,10 +226,11 @@ func (p *ExplorerPage) loadSnapshots(repoID string) {
 			if err != nil {
 				p.snapOK = false
 				p.snapshots = nil
-				p.snapID = ""
+				p.snapID.Set("")
 				p.resetTree()
 				p.entriesFor = ""
-				p.status = "Could not load backups: " + err.Error()
+				p.status.Set("Could not load backups: " + err.Error())
+				p.bump()
 				return
 			}
 			p.snapOK = true
@@ -228,52 +245,48 @@ func (p *ExplorerPage) loadSnapshots(repoID string) {
 				}
 			})
 			p.snapshots = snaps
-			p.status = fmt.Sprintf("%d backup(s).", len(snaps))
+			p.status.Set(fmt.Sprintf("%d backup(s).", len(snaps)))
 			if len(snaps) == 0 {
-				p.snapID = ""
+				p.snapID.Set("")
 				p.resetTree()
 				p.entriesFor = ""
+				p.bump()
 				return
 			}
-			keep := ""
-			for _, s := range snaps {
-				if s.ID == p.snapID {
-					keep = s.ID
-					break
-				}
-			}
-			if keep == "" {
+			keep := p.snapID.Peek()
+			if !p.hasSnapshot(keep) {
 				keep = snaps[0].ID
 			}
-			if keep != p.snapID {
-				p.snapID = keep
+			if keep != p.snapID.Peek() {
+				p.snapID.Set(keep)
 				p.resetTree()
 				p.entriesFor = ""
 				p.entriesLoad = false
 				p.entriesGen++
 			}
+			p.bump()
 			p.loadEntries(p.svc.Config())
 		})
 	}()
 }
 
 func (p *ExplorerPage) loadEntries(cfg config.Config) {
-	if p.snapID == "" || p.entriesLoad || p.entriesFor == p.snapID {
+	snapshotID := p.snapID.Peek()
+	if snapshotID == "" || p.entriesLoad || p.entriesFor == snapshotID {
 		return
 	}
-	repo := cfg.FindRepository(p.repoID)
+	repo := cfg.FindRepository(p.repoID.Peek())
 	if repo == nil {
 		return
 	}
 	repoCopy := *repo
-	snapshotID := p.snapID
 	paths := p.snapshotPaths(snapshotID)
 	p.entriesLoad = true
 	p.entriesFor = snapshotID
 	p.entriesGen++
 	gen := p.entriesGen
-	p.status = "Loading files…"
-	p.svc.Host.Redraw()
+	p.status.Set("Loading files…")
+	p.bump()
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
@@ -293,7 +306,9 @@ func (p *ExplorerPage) loadEntries(cfg config.Config) {
 			p.entriesLoad = false
 			if err != nil {
 				p.resetTree()
-				p.status = "Could not list files: " + err.Error()
+				p.entriesFor = ""
+				p.status.Set("Could not list files: " + err.Error())
+				p.bump()
 				return
 			}
 			cwd := p.cwd
@@ -303,17 +318,26 @@ func (p *ExplorerPage) loadEntries(cfg config.Config) {
 			} else {
 				p.cwd = ""
 			}
-			p.fileList = ui.ListState{}
-			p.fileSel = -1
-			p.status = "Loaded."
+			p.fileSel.Set("")
+			p.status.Set("Loaded.")
+			p.bump()
 		})
 	}()
 }
 
+func (p *ExplorerPage) hasSnapshot(id string) bool {
+	for _, snapshot := range p.snapshots {
+		if snapshot.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *ExplorerPage) snapshotPaths(snapshotID string) []string {
-	for _, s := range p.snapshots {
-		if s.ID == snapshotID {
-			return s.Paths
+	for _, snapshot := range p.snapshots {
+		if snapshot.ID == snapshotID {
+			return snapshot.Paths
 		}
 	}
 	return nil
@@ -327,16 +351,17 @@ func (p *ExplorerPage) refresh(cfg config.Config) {
 	p.snapRepo = ""
 	p.entriesFor = ""
 	p.Ensure(cfg)
+	p.bump()
 }
 
 // --- navigation ----------------------------------------------------------
 
 func (p *ExplorerPage) openDir(rel string) {
 	if rel != p.cwd {
-		p.fileSel = -1
-		p.fileList = ui.ListState{}
+		p.fileSel.Set("")
 	}
 	p.cwd = rel
+	p.bump()
 }
 
 func (p *ExplorerPage) up() {
@@ -367,17 +392,18 @@ func (p *ExplorerPage) currentItems() []explorerItem {
 
 // --- download ------------------------------------------------------------
 
-func (p *ExplorerPage) download(cfg config.Config, item explorerItem) {
+func (p *ExplorerPage) download(item explorerItem) {
 	if p.downloading {
 		return
 	}
-	repo := cfg.FindRepository(p.repoID)
+	cfg := p.svc.Config()
+	repo := cfg.FindRepository(p.repoID.Peek())
 	if repo == nil {
-		p.status = "Source not found."
+		p.status.Set("Source not found.")
 		return
 	}
 	if item.snapshotPath == "" {
-		p.status = "This file has no path to download."
+		p.status.Set("This file has no path to download.")
 		return
 	}
 	initial := item.name
@@ -386,29 +412,31 @@ func (p *ExplorerPage) download(cfg config.Config, item explorerItem) {
 	}
 
 	repoCopy := *repo
-	snapshotID := p.snapID
+	snapshotID := p.snapID.Peek()
 	p.downloading = true
-	p.status = "Choose where to save " + item.name + "…"
-	p.svc.Host.Redraw()
+	p.status.Set("Choose where to save " + item.name + "…")
+	p.bump()
 
 	go func() {
 		target, err := p.svc.Host.ChooseSave("Save "+item.name, initial)
 		if err != nil {
 			p.svc.Host.Update(func() {
 				p.downloading = false
-				p.status = "Could not open the save dialog: " + err.Error()
+				p.status.Set("Could not open the save dialog: " + err.Error())
+				p.bump()
 			})
 			return
 		}
 		if target == "" {
 			p.svc.Host.Update(func() {
 				p.downloading = false
-				p.status = ""
+				p.status.Set("")
+				p.bump()
 			})
 			return
 		}
 
-		p.svc.Host.Update(func() { p.status = "Downloading " + item.name + "…" })
+		p.svc.Host.Update(func() { p.status.Set("Downloading " + item.name + "…") })
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		defer cancel()
 
@@ -430,148 +458,134 @@ func (p *ExplorerPage) download(cfg config.Config, item explorerItem) {
 		p.svc.Host.Update(func() {
 			p.downloading = false
 			if derr != nil {
-				p.status = "Download failed: " + derr.Error()
+				p.status.Set("Download failed: " + derr.Error())
+				p.bump()
 				return
 			}
-			p.status = "Saved to " + target
+			p.status.Set("Saved to " + target)
+			p.bump()
 		})
 	}()
 }
 
 // --- view pieces ---------------------------------------------------------
 
-func (p *ExplorerPage) snapshotPicker(c *ui.Context) ui.Element {
-	t := c.Theme()
-	sel := ui.SelectBase(c, &p.snapID)
-	sel.Trigger.Padding(6, 10).Radius(t.Radius).Border(1, t.Border).Background(t.Surface).Children(func() {
-		label := "Choose a backup"
-		for _, s := range p.snapshots {
-			if s.ID == p.snapID {
-				label = snapshotLabel(s)
-				break
+func (p *ExplorerPage) snapshotPicker() {
+	sel := ui.SelectBase(p.snapID)
+	sel.Trigger.Label("Backup").Style(styles.SelectTrigger, styles.PickerNarrow).
+		Disabled(func() bool { return p.snapLoad || len(p.snapshots) == 0 }).Children(func() {
+		ui.Text(func() string {
+			for _, snapshot := range p.snapshots {
+				if snapshot.ID == p.snapID.Get() {
+					return snapshotLabel(snapshot)
+				}
 			}
-		}
-		ui.Text(c, label).Grow(1).SingleLine()
-		ui.Text(c, "▾").TextColor(t.TextMuted)
+			return "Choose a backup"
+		}).Style(styles.SelectLabel)
+		ui.Text("▾").Style(styles.SelectChevron)
 	})
 	sel.Popup(func(panel ui.Element) {
-		panel.Padding(4).Radius(t.Radius*2).Background(t.Surface).Border(1, t.Border)
-		for _, s := range p.snapshots {
-			item := sel.Item(s.ID).Padding(4, 10).Radius(t.Radius)
-			if item.Highlighted() {
-				item.Background(t.Accent).TextColor(t.AccentText)
-			}
-			item.Children(func() {
-				ui.Text(c, snapshotLabel(s)).SingleLine()
-				if s.Hostname != "" {
-					ui.Text(c, s.Hostname).FontSize(11).TextColor(t.TextMuted).SingleLine()
+		panel.Style(styles.SelectPopup)
+		for _, snapshot := range p.snapshots {
+			sel.Item(snapshot.ID).Label(snapshotLabel(snapshot)).Style(styles.SelectOption).Children(func() {
+				ui.Text(snapshotLabel(snapshot)).Style(styles.SelectOptionTitle)
+				if snapshot.Hostname != "" {
+					ui.Text(snapshot.Hostname).Style(styles.SelectOptionMeta)
 				}
 			})
 		}
 	})
-	return sel.Trigger
 }
 
-func (p *ExplorerPage) filesView(c *ui.Context, cfg config.Config) {
-	if p.snapID == "" {
+func (p *ExplorerPage) filesView() {
+	switch {
+	case p.snapID.Peek() == "":
 		if p.snapOK && len(p.snapshots) == 0 {
-			components.Muted(c, "No backups in this source yet.")
+			components.Muted("No backups in this source yet.")
 		} else {
-			components.Muted(c, "Choose a backup to browse its files.")
+			components.Muted("Choose a backup to browse its files.")
 		}
 		return
-	}
-	if p.entriesLoad {
-		components.Muted(c, "Loading files…")
+	case p.entriesLoad:
+		components.Muted("Loading files…")
 		return
-	}
-	if p.tree == nil {
-		components.Muted(c, "No files to show.")
+	case p.tree == nil:
+		components.Muted("No files to show.")
 		return
 	}
 
-	t := c.Theme()
-	ui.Column(c).Grow(1).Gap(6).Children(func() {
-		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Button(c, "Up").Disabled(p.cwd == "").OnClick(p.up)
+	ui.Column().Style(styles.FilesPane).Children(func() {
+		ui.Row().Style(styles.MetaRow).Children(func() {
+			ui.Button("Up").Disabled(func() bool { return p.cwd == "" }).OnClick(p.up)
 			crumbs := []string{p.rootName}
 			if p.cwd != "" {
 				crumbs = append(crumbs, strings.Split(p.cwd, "/")...)
 			}
-			chosen := -1
-			bc := ui.Breadcrumbs(c, crumbs, &chosen)
-			if bc.Changed() && chosen >= 0 {
+			ui.Breadcrumbs(crumbs, func(chosen int) {
 				if chosen == 0 {
 					p.openDir("")
-				} else {
-					parts := strings.Split(p.cwd, "/")
-					p.openDir(strings.Join(parts[:min(chosen, len(parts))], "/"))
+					return
 				}
-			}
+				parts := strings.Split(p.cwd, "/")
+				p.openDir(strings.Join(parts[:min(chosen, len(parts))], "/"))
+			}).Label("Path")
 		})
 
 		items := p.currentItems()
 		if len(items) == 0 {
-			components.Muted(c, "This folder is empty.")
+			components.Muted("This folder is empty.")
 			return
 		}
 
-		ui.Column(c).Grow(1).Gap(4).Children(func() {
-			ui.Row(c).Padding(2, 8).Children(func() {
-				ui.Text(c, "Name").Bold().Grow(1)
-				ui.Text(c, "Size").Bold().Width(90).TextAlign(ui.End)
-				ui.Text(c, "Action").Bold().Width(104).TextAlign(ui.End)
+		ui.Column().Style(styles.BoundedPane).Children(func() {
+			ui.Row().Style(styles.FileHeaderRow).Children(func() {
+				ui.Text("Name").Style(styles.FileHeaderName)
+				ui.Text("Size").Style(styles.FileHeaderSize)
+				ui.Text("Action").Style(styles.FileHeaderAction)
 			})
-			ui.Divider(c)
+			ui.Divider()
 
-			p.fileList.Selected = &p.fileSel
-			p.fileList.Key = func(i int) any { return items[i].rel }
-			p.fileList.Label = func(i int) string { return items[i].name }
-			list := ui.List(c, &p.fileList, len(items), func(i int) {
-				item := items[i]
-				ui.Row(c).Padding(3, 8).Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, item.name).Grow(1).SingleLine()
-					switch {
-					case item.dir:
-						ui.Text(c, "folder").FontSize(11).Width(90).TextAlign(ui.End).TextColor(t.TextMuted)
-					case item.typ == "symlink" || item.typ == "link":
-						ui.Text(c, "link").FontSize(11).Width(90).TextAlign(ui.End).TextColor(t.TextMuted)
-					default:
-						ui.Text(c, lib.HumanBytes(item.size)).FontSize(11).Width(90).TextAlign(ui.End)
-					}
+			ui.List(items, func(item explorerItem) string { return item.rel },
+				func(item explorerItem, row ui.ListRow) {
+					ui.Row().Style(styles.FileRow).Children(func() {
+						ui.Text(item.name).Style(styles.FileName)
+						switch {
+						case item.dir:
+							ui.Text("folder").Style(styles.FileKind)
+						case item.typ == "symlink" || item.typ == "link":
+							ui.Text("link").Style(styles.FileKind)
+						default:
+							ui.Text(lib.HumanBytes(item.size)).Style(styles.FileBytes)
+						}
+						if item.dir {
+							ui.Button("Open").OnClick(func() { p.openDir(item.rel) })
+						} else if item.typ != "symlink" && item.typ != "link" {
+							ui.Button("Download…").Disabled(func() bool { return p.downloading }).OnClick(func() { p.download(item) })
+						} else {
+							ui.Box().Style(styles.FileActionGap)
+						}
+					})
+				}).Select(p.fileSel).
+				OnActivate(func(item explorerItem) {
 					if item.dir {
-						ui.Button(c, "Open").OnClick(func() { p.openDir(item.rel) })
-					} else if item.typ != "symlink" && item.typ != "link" {
-						ui.Button(c, "Download…").Disabled(p.downloading).OnClick(func() { p.download(cfg, item) })
+						p.openDir(item.rel)
 					} else {
-						ui.Box(c).Width(104)
+						p.download(item)
 					}
-				})
-			}).Grow(1)
-
-			if list.Changed() && (p.fileSel < 0 || p.fileSel >= len(items)) {
-				p.fileSel = -1
-			}
-			if list.Submitted() && p.fileSel >= 0 && p.fileSel < len(items) {
-				item := items[p.fileSel]
-				if item.dir {
-					p.openDir(item.rel)
-				} else {
-					p.download(cfg, item)
-				}
-			}
+				}).
+				Style(styles.Bounded)
 		})
 	})
 }
 
 // --- helpers -------------------------------------------------------------
 
-func snapshotLabel(s restic.Snapshot) string {
-	id := s.ShortID
+func snapshotLabel(snapshot restic.Snapshot) string {
+	id := snapshot.ShortID
 	if id == "" {
-		id = lib.ShortID(s.ID)
+		id = lib.ShortID(snapshot.ID)
 	}
-	return fmt.Sprintf("%s · %s", lib.LocalTime(s.Time), id)
+	return fmt.Sprintf("%s · %s", lib.LocalTime(snapshot.Time), id)
 }
 
 func splitExplorerPath(rel string) (parent, name string) {

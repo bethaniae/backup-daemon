@@ -18,10 +18,21 @@ func jobsFixture() config.Config {
 	}
 }
 
+func assertViewClean(t *testing.T, tt *ui.Tester) {
+	t.Helper()
+	if untracked := tt.Untracked(); len(untracked) > 0 {
+		t.Errorf("signals read once in a view body: %v", untracked)
+	}
+	if writes := tt.OwnedWrites(); len(writes) > 0 {
+		t.Errorf("signals written in a view body: %v", writes)
+	}
+}
+
 func TestJobsRendersFixture(t *testing.T) {
 	cfg := jobsFixture()
 	p := NewJobsPage(nil)
-	tt := ui.NewTester(func(c *ui.Context) { p.View(c, cfg) }, 900, 650)
+	tt := ui.NewTester(func() { p.View(cfg) }, 900, 650)
+	assertViewClean(t, tt)
 	for _, want := range []string{"Jobs", "Daily", "Backup job", "New job", "Run now"} {
 		if !tt.HasText(want) {
 			t.Errorf("missing %q; texts: %q", want, tt.Texts())
@@ -34,7 +45,8 @@ func TestJobsRendersFixture(t *testing.T) {
 func TestJobsNewButtonStaysPut(t *testing.T) {
 	cfg := jobsFixture()
 	p := NewJobsPage(nil)
-	tt := ui.NewTester(func(c *ui.Context) { p.View(c, cfg) }, 900, 650)
+	tt := ui.NewTester(func() { p.View(cfg) }, 900, 650)
+	assertViewClean(t, tt)
 	before, ok := tt.Find("New job")
 	if !ok {
 		t.Fatal("New job button not found")

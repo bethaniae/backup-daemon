@@ -10,121 +10,149 @@ import (
 
 	"github.com/bethaniae/backup-daemon/internal/app/components"
 	"github.com/bethaniae/backup-daemon/internal/app/lib"
+	"github.com/bethaniae/backup-daemon/internal/app/styles"
 	"github.com/bethaniae/backup-daemon/internal/config"
 	"github.com/bethaniae/backup-daemon/internal/restic"
 )
 
 type repoEditor struct {
-	ID           string
-	Name         string
-	LocalPath    string
-	Location     string
-	Password     string
-	RestUsername string
-	RestPassword string
-	CACertPath   string
-	Notes        string
-	Status       string
-	Busy         bool
-	Loaded       bool
+	ID     string
+	Loaded bool
+
+	Name         *ui.Signal[string]
+	LocalPath    *ui.Signal[string]
+	Location     *ui.Signal[string]
+	Password     *ui.Signal[string]
+	RestUsername *ui.Signal[string]
+	RestPassword *ui.Signal[string]
+	CACertPath   *ui.Signal[string]
+	Notes        *ui.Signal[string]
+	Status       *ui.Signal[string]
+	Busy         *ui.Signal[bool]
+}
+
+func newRepoEditor() repoEditor {
+	return repoEditor{
+		Name:         newSignal(""),
+		LocalPath:    newSignal(""),
+		Location:     newSignal(""),
+		Password:     newSignal(""),
+		RestUsername: newSignal(""),
+		RestPassword: newSignal(""),
+		CACertPath:   newSignal(""),
+		Notes:        newSignal(""),
+		Status:       newSignal(""),
+		Busy:         newSignal(false),
+	}
 }
 
 // SourcesPage owns the Sources screen: repository editor, list selection
 // and confirmation dialog. All fields are main-thread-only.
 type SourcesPage struct {
 	svc *lib.Services
+	pageState
 
-	repoList ui.ListState
-	repoSel  int
+	repoSel *ui.Signal[string]
 
 	repoEditor repoEditor
 
-	confirmRepoDelete bool
+	confirmRepoDelete *ui.Signal[bool]
 }
 
 func NewSourcesPage(svc *lib.Services) *SourcesPage {
-	return &SourcesPage{svc: svc, repoSel: -1}
+	return &SourcesPage{
+		svc: svc, pageState: newPageState(),
+		repoSel:           newSignal(""),
+		repoEditor:        newRepoEditor(),
+		confirmRepoDelete: newSignal(false),
+	}
 }
 
-func (p *SourcesPage) View(c *ui.Context, cfg config.Config) {
-	p.Ensure(cfg)
-	repos := cfg.Repositories
+func (p *SourcesPage) View(cfg config.Config) {
+	ensureOnMount(func() { p.Ensure(cfg) })
 
-	ui.Column(c).Fill().Padding(20).Gap(10).Children(func() {
-		components.PageTitle(c, "Sources")
+	ui.Watch(func() string { return p.repoSel.Get() }, func(id, prev string) {
+		if id == "" || id == p.repoEditor.ID {
+			return
+		}
+		if r := cfg.FindRepository(id); r != nil {
+			p.LoadRepo(*r)
+			p.bump()
+		}
+	})
 
-		ui.Row(c).Grow(1).Gap(16).AlignItems(ui.Stretch).Children(func() {
-			ui.Column(c).Width(300).Gap(16).Children(func() {
-				// Rows take the height a List estimates before it has
-				// measured them, so the auto-sized scroll area keeps its
-				// height from the first frame and the button below it
-				// does not move once the rows are measured.
-				rowHeight := c.Theme().Space(8)
-				ui.Scroll(c).Children(func() {
-					if len(repos) == 0 {
-						components.Muted(c, "No sources yet.")
+	p.content(func() {
+		ui.Column().Style(styles.Page).Children(func() {
+			components.PageTitle("Sources")
+
+			ui.Row().Style(styles.Split).Children(func() {
+				ui.Column().Style(styles.SidePane).Children(func() {
+					if len(cfg.Repositories) == 0 {
+						components.Muted("No sources yet.")
 					} else {
-						p.repoList.Selected = &p.repoSel
-						p.repoList.Key = func(i int) any { return repos[i].ID }
-						p.repoList.Label = func(i int) string { return repos[i].Name }
-						if ui.List(c, &p.repoList, len(repos), func(i int) {
-							ui.Row(c).Height(rowHeight).Padding(0, 8).AlignItems(ui.Center).Children(func() {
-								ui.Text(c, repos[i].Name).SingleLine()
-							})
-						}).Changed() {
-							p.SelectRepo(repos[clampIndex(p.repoSel, len(repos))])
-						}
+						ui.List(cfg.Repositories, func(r config.Repository) string { return r.ID },
+							func(r config.Repository, row ui.ListRow) {
+								ui.Row().Style(styles.Row).Children(func() {
+									ui.Text(r.Name).Style(styles.RowOneLine)
+								})
+							}).Select(p.repoSel).RowStyle(styles.RowHover).Style(styles.Bounded)
 					}
+					ui.Button("New source").OnClick(p.NewRepo)
 				})
-				ui.Button(c, "New source").OnClick(p.NewRepo)
-			})
 
-			ui.Scroll(c).Grow(1).Children(func() {
-				ui.Column(c).Gap(14).Children(func() {
-					p.repoForm(c, cfg)
+				ui.ScrollView().Style(styles.ScrollGrow).Children(func() {
+					ui.Column().Style(styles.Stack).Children(func() {
+						p.repoForm()
+					})
 				})
 			})
-
 		})
 	})
 
-	if p.confirmRepoDelete {
-		switch ui.AlertDialog(c, &p.confirmRepoDelete, "Delete this source?",
-			"Its jobs will be deleted too. Backup data in the restic repository is not touched.",
-			"Cancel", "Delete") {
-		case 1:
-			p.DeleteRepo()
-		}
-	}
+	ui.AlertDialog(p.confirmRepoDelete, "Delete this source?",
+		"Its jobs will be deleted too. Backup data in the restic repository is not touched.",
+		ui.AlertButton{Label: "Cancel"},
+		ui.AlertButton{Label: "Delete", Destructive: true, OnClick: p.DeleteRepo})
 }
 
 // --- list / editor loading ----------------------------------------------
 
 func (p *SourcesPage) Ensure(cfg config.Config) {
-	if len(cfg.Repositories) == 0 {
-		p.repoSel = -1
-		if !p.repoEditor.Loaded {
-			p.repoEditor = repoEditor{Loaded: true}
+	repos := cfg.Repositories
+	e := &p.repoEditor
+	if len(repos) == 0 {
+		p.repoSel.Set("")
+		if !e.Loaded {
+			*e = newRepoEditor()
+			e.Loaded = true
 		}
-	} else if !p.repoEditor.Loaded {
-		p.repoSel = clampIndex(p.repoSel, len(cfg.Repositories))
-		p.LoadRepo(cfg.Repositories[p.repoSel])
+		return
+	}
+	if e.Loaded && e.ID != "" && cfg.FindRepository(e.ID) == nil {
+		*e = newRepoEditor()
+	}
+	if !e.Loaded {
+		p.repoSel.Set(repos[0].ID)
+		p.LoadRepo(repos[0])
+	} else if p.repoSel.Get() == "" && e.ID != "" {
+		p.repoSel.Set(e.ID)
 	}
 }
 
 func (p *SourcesPage) LoadRepo(r config.Repository) {
-	p.repoEditor = repoEditor{
-		ID:           r.ID,
-		Name:         r.Name,
-		LocalPath:    r.LocalPath,
-		Location:     r.Location,
-		Password:     r.Password,
-		RestUsername: r.RestUsername,
-		RestPassword: r.RestPassword,
-		CACertPath:   r.CACertPath,
-		Notes:        lib.NotesValue(r),
-		Loaded:       true,
-	}
+	e := &p.repoEditor
+	e.ID = r.ID
+	e.Name.Set(r.Name)
+	e.LocalPath.Set(r.LocalPath)
+	e.Location.Set(r.Location)
+	e.Password.Set(r.Password)
+	e.RestUsername.Set(r.RestUsername)
+	e.RestPassword.Set(r.RestPassword)
+	e.CACertPath.Set(r.CACertPath)
+	e.Notes.Set(lib.NotesValue(r))
+	e.Status.Set("")
+	e.Busy.Set(false)
+	e.Loaded = true
 }
 
 func (p *SourcesPage) SelectRepo(r config.Repository) {
@@ -137,8 +165,8 @@ func (p *SourcesPage) SelectedID(cfg config.Config) string {
 	if p.repoEditor.ID != "" {
 		return p.repoEditor.ID
 	}
-	if p.repoSel >= 0 && p.repoSel < len(cfg.Repositories) {
-		return cfg.Repositories[p.repoSel].ID
+	if id := p.repoSel.Peek(); id != "" && cfg.FindRepository(id) != nil {
+		return id
 	}
 	if len(cfg.Repositories) > 0 {
 		return cfg.Repositories[0].ID
@@ -147,12 +175,17 @@ func (p *SourcesPage) SelectedID(cfg config.Config) string {
 }
 
 func (p *SourcesPage) NewRepo() {
-	p.repoSel = -1
+	p.repoSel.Set("")
 	loc := ""
 	if cfg := p.svc.Config(); cfg.Settings.RESTURL != "" {
 		loc = "rest:" + strings.TrimRight(cfg.Settings.RESTURL, "/") + "/"
 	}
-	p.repoEditor = repoEditor{Loaded: true, Name: "New Source", Location: loc}
+	e := newRepoEditor()
+	e.Loaded = true
+	e.Name.Set("New Source")
+	e.Location.Set(loc)
+	p.repoEditor = e
+	p.bump()
 }
 
 func (p *SourcesPage) SaveRepo() {
@@ -160,17 +193,20 @@ func (p *SourcesPage) SaveRepo() {
 	if !e.Loaded {
 		return
 	}
-	if strings.TrimSpace(e.Name) == "" || strings.TrimSpace(e.Location) == "" {
-		e.Status = "Name and source location are required."
+	name := strings.TrimSpace(e.Name.Get())
+	location := strings.TrimSpace(e.Location.Get())
+	local := strings.TrimSpace(e.LocalPath.Get())
+	if name == "" || location == "" {
+		e.Status.Set("Name and source location are required.")
 		return
 	}
-	if strings.TrimSpace(e.LocalPath) == "" {
-		e.Status = "Set the local copy folder (the folder to keep synced)."
+	if local == "" {
+		e.Status.Set("Set the local copy folder (the folder to keep synced).")
 		return
 	}
-	loc := lib.NormalizeLocation(e.Location)
+	loc := lib.NormalizeLocation(location)
 	if !lib.IsValidRepositoryLocation(loc) {
-		e.Status = "Source location is not a valid restic location."
+		e.Status.Set("Source location is not a valid restic location.")
 		return
 	}
 
@@ -182,16 +218,16 @@ func (p *SourcesPage) SaveRepo() {
 
 	// Write secrets first: if the credential store is unavailable, keep the
 	// plaintext in config.json rather than losing the password.
-	typedPassword := e.Password
+	typedPassword := e.Password.Get()
 	if typedPassword != "" {
 		if err := p.svc.Secrets.Set(config.RepoPasswordKey(id), typedPassword); err == nil {
 			typedPassword = ""
 		} else {
 			p.svc.Status.SetKeyringWarning("No OS credential store: repository passwords stay in config.json. Protect that file.")
-			e.Status = "Saved without the OS credential store; the password is in config.json."
+			e.Status.Set("Saved without the OS credential store; the password is in config.json.")
 		}
 	}
-	typedREST := e.RestPassword
+	typedREST := e.RestPassword.Get()
 	restStored := false
 	if typedREST != "" {
 		if err := p.svc.Secrets.Set(config.RepoRESTPasswordKey(id), typedREST); err == nil {
@@ -202,11 +238,9 @@ func (p *SourcesPage) SaveRepo() {
 		}
 	}
 
-	name := strings.TrimSpace(e.Name)
-	local := strings.TrimSpace(e.LocalPath)
-	restUser := strings.TrimSpace(e.RestUsername)
-	ca := strings.TrimSpace(e.CACertPath)
-	notes := e.Notes
+	restUser := strings.TrimSpace(e.RestUsername.Get())
+	ca := strings.TrimSpace(e.CACertPath.Get())
+	notes := e.Notes.Get()
 
 	err := p.svc.Store.Update(func(c *config.Config) error {
 		repo := c.FindRepository(id)
@@ -220,11 +254,11 @@ func (p *SourcesPage) SaveRepo() {
 		repo.Notes = &notes
 		repo.RestUsername = restUser
 		repo.CACertPath = ca
-		if e.Password != "" {
+		if e.Password.Get() != "" {
 			// Empty means the password moved to the credential store.
 			repo.Password = typedPassword
 		}
-		if e.RestPassword != "" {
+		if e.RestPassword.Get() != "" {
 			repo.RestPassword = typedREST
 			if restStored {
 				repo.RestPassword = ""
@@ -233,27 +267,20 @@ func (p *SourcesPage) SaveRepo() {
 		return nil
 	})
 	if err != nil {
-		e.Status = "Save failed: " + err.Error()
+		e.Status.Set("Save failed: " + err.Error())
 		return
 	}
-	e.Password = ""
-	e.RestPassword = ""
+	e.Password.Set("")
+	e.RestPassword.Set("")
 	e.Loaded = true
-	if e.Status == "" {
-		e.Status = "Saved."
+	if status := e.Status.Get(); status != "" {
+		e.Status.Set(status + " Saved.")
 	} else {
-		e.Status += " Saved."
+		e.Status.Set("Saved.")
 	}
-
-	// Keep the list selection on the saved source.
-	cfg := p.svc.Config()
-	for i := range cfg.Repositories {
-		if cfg.Repositories[i].ID == id {
-			p.repoSel = i
-			break
-		}
-	}
-	p.svc.Host.Redraw()
+	p.repoSel.Set(id)
+	p.svc.ConfigChanged()
+	p.bump()
 }
 
 func (p *SourcesPage) DeleteRepo() {
@@ -280,37 +307,39 @@ func (p *SourcesPage) DeleteRepo() {
 		return nil
 	})
 	if err != nil {
-		e.Status = "Delete failed: " + err.Error()
+		e.Status.Set("Delete failed: " + err.Error())
 		return
 	}
 	_ = p.svc.Secrets.Delete(config.RepoPasswordKey(id))
 	_ = p.svc.Secrets.Delete(config.RepoRESTPasswordKey(id))
 
-	p.repoEditor = repoEditor{}
-	p.repoSel = -1
+	p.repoEditor = newRepoEditor()
+	p.repoSel.Set("")
+	p.svc.ConfigChanged()
 	p.Ensure(p.svc.Config())
-	p.svc.Host.Redraw()
+	p.bump()
 }
 
 func (p *SourcesPage) editorRepository() config.Repository {
 	e := &p.repoEditor
 	return config.Repository{
 		ID:           e.ID,
-		Name:         e.Name,
-		LocalPath:    e.LocalPath,
-		Location:     lib.NormalizeLocation(e.Location),
-		Password:     e.Password,
-		RestUsername: e.RestUsername,
-		RestPassword: e.RestPassword,
-		CACertPath:   e.CACertPath,
+		Name:         e.Name.Get(),
+		LocalPath:    e.LocalPath.Get(),
+		Location:     lib.NormalizeLocation(e.Location.Get()),
+		Password:     e.Password.Get(),
+		RestUsername: e.RestUsername.Get(),
+		RestPassword: e.RestPassword.Get(),
+		CACertPath:   e.CACertPath.Get(),
 	}
 }
 
 func (p *SourcesPage) testRepo() {
 	e := &p.repoEditor
 	repo := p.editorRepository()
-	e.Busy = true
-	e.Status = "Testing connection…"
+	e.Busy.Set(true)
+	e.Status.Set("Testing connection…")
+	p.bump()
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -323,15 +352,16 @@ func (p *SourcesPage) testRepo() {
 			ok = p.svc.Restic.IsInitialized(ctx, resolved)
 		}
 		p.svc.Host.Update(func() {
-			e.Busy = false
+			e.Busy.Set(false)
 			switch {
 			case err != nil:
-				e.Status = "Error: " + err.Error()
+				e.Status.Set("Error: " + err.Error())
 			case ok:
-				e.Status = "Connection OK (source exists)."
+				e.Status.Set("Connection OK (source exists).")
 			default:
-				e.Status = "Source not found. Use Initialize source to create it."
+				e.Status.Set("Source not found. Use Initialize source to create it.")
 			}
+			p.bump()
 		})
 	}()
 }
@@ -339,8 +369,9 @@ func (p *SourcesPage) testRepo() {
 func (p *SourcesPage) initRepo() {
 	e := &p.repoEditor
 	repo := p.editorRepository()
-	e.Busy = true
-	e.Status = "Initializing remote source… (your local copy is not touched)"
+	e.Busy.Set(true)
+	e.Status.Set("Initializing remote source… (your local copy is not touched)")
+	p.bump()
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
@@ -353,12 +384,14 @@ func (p *SourcesPage) initRepo() {
 			result, err = p.svc.Restic.Init(ctx, resolved)
 		}
 		p.svc.Host.Update(func() {
-			e.Busy = false
+			e.Busy.Set(false)
 			if err != nil {
-				e.Status = "Init failed: " + err.Error()
+				e.Status.Set("Init failed: " + err.Error())
+				p.bump()
 				return
 			}
-			e.Status = result.Message
+			e.Status.Set(result.Message)
+			p.bump()
 		})
 		if err == nil && result.Success {
 			p.svc.Notifier.Show("Source", fmt.Sprintf("%s: %s", repo.Name, result.Message), false)
@@ -368,62 +401,70 @@ func (p *SourcesPage) initRepo() {
 
 // --- forms ---------------------------------------------------------------
 
-func (p *SourcesPage) repoForm(c *ui.Context, cfg config.Config) {
+func (p *SourcesPage) repoForm() {
 	e := &p.repoEditor
-	t := c.Theme()
-	ui.Column(c).Gap(8).Children(func() {
-		ui.Text(c, "Source details").FontSize(16).Bold()
-		if !e.Loaded || (e.ID == "" && e.Name == "") {
-			components.Muted(c, "Choose a source on the left, or create one.")
+
+	ui.Column().Style(styles.StackTight).Children(func() {
+		ui.Text("Source details").Style(styles.SectionTitle)
+		if !e.Loaded || (e.ID == "" && e.Name.Peek() == "") {
+			components.Muted("Choose a source on the left, or create one.")
 			return
 		}
-		ui.Form(c, func() {
-			ui.Field(c, "Name", func() { ui.TextInput(c, &e.Name).Placeholder("Friendly name") })
-			ui.Field(c, "Local folder", func() {
-				ui.Row(c).Gap(6).Children(func() {
-					ui.TextInput(c, &e.LocalPath).Grow(1).Placeholder("Folder to keep backed up")
-					ui.Button(c, "Browse…").OnClick(func() {
-						p.svc.Host.PickFolder("Choose the local copy folder to sync", e.LocalPath, func(path string) { e.LocalPath = path })
+		ui.Form(func() {
+			ui.Field("Name", func() {
+				ui.TextInput(e.Name).Placeholder("Friendly name")
+			})
+			ui.Field("Local folder", func() {
+				ui.Row().Style(styles.FieldRow).Children(func() {
+					ui.TextInput(e.LocalPath).Placeholder("Folder to keep backed up").Style(styles.Grow)
+					ui.Button("Browse…").OnClick(func() {
+						p.svc.Host.PickFolder("Choose the local copy folder to sync", e.LocalPath.Peek(), func(path string) {
+							e.LocalPath.Set(path)
+						})
 					})
 				})
 			}).Description("The folder restic reads. It is never modified.")
-			ui.Field(c, "Location", func() {
-				ui.TextInput(c, &e.Location).Placeholder("rest:https://restic.example.com/myrepo/")
+			ui.Field("Location", func() {
+				ui.TextInput(e.Location).Placeholder("rest:https://restic.example.com/myrepo/")
 			}).Description("Use rest: for rest-server. sftp:, s3: and rclone: pass through to restic.")
-			ui.Field(c, "Password", func() {
-				ui.TextInput(c, &e.Password).Password().Placeholder("Leave blank to keep the stored password")
+			ui.Field("Password", func() {
+				ui.TextInput(e.Password).Password(true).Placeholder("Leave blank to keep the stored password")
 			}).Description("Stored in the OS credential store when available.")
-			ui.Field(c, "REST username", func() {
-				ui.TextInput(c, &e.RestUsername).Placeholder("rest-server user (optional)")
+			ui.Field("REST username", func() {
+				ui.TextInput(e.RestUsername).Placeholder("rest-server user (optional)")
 			})
-			ui.Field(c, "REST password", func() {
-				ui.TextInput(c, &e.RestPassword).Password().Placeholder("Leave blank to keep the stored password")
+			ui.Field("REST password", func() {
+				ui.TextInput(e.RestPassword).Password(true).Placeholder("Leave blank to keep the stored password")
 			})
-			ui.Field(c, "CA certificate", func() {
-				ui.Row(c).Gap(6).Children(func() {
-					ui.TextInput(c, &e.CACertPath).Grow(1).Placeholder("PEM file (optional)")
-					ui.Button(c, "Browse…").OnClick(func() {
-						p.svc.Host.PickFile("Choose a CA certificate", e.CACertPath, func(path string) { e.CACertPath = path })
+			ui.Field("CA certificate", func() {
+				ui.Row().Style(styles.FieldRow).Children(func() {
+					ui.TextInput(e.CACertPath).Placeholder("PEM file (optional)").Style(styles.Grow)
+					ui.Button("Browse…").OnClick(func() {
+						p.svc.Host.PickFile("Choose a CA certificate", e.CACertPath.Peek(), func(path string) {
+							e.CACertPath.Set(path)
+						})
 					})
 				})
 			})
-			ui.Field(c, "Notes", func() {
-				ui.TextArea(c, &e.Notes).Height(60).Placeholder("Optional")
+			ui.Field("Notes", func() {
+				ui.TextArea(e.Notes).Placeholder("Optional").Style(styles.NotesArea)
 			})
 		})
 
-		ui.Row(c).Gap(8).Children(func() {
-			ui.PrimaryButton(c, "Save").Disabled(e.Busy).OnClick(p.SaveRepo)
-			ui.Button(c, "Test connection").Disabled(e.Busy || e.ID == "").OnClick(p.testRepo)
-			ui.Button(c, "Initialize source").Disabled(e.Busy || e.ID == "").OnClick(p.initRepo)
-			ui.Button(c, "Delete").Disabled(e.Busy || e.ID == "").OnClick(func() { p.confirmRepoDelete = true })
+		ui.Row().Style(styles.ControlRow).Children(func() {
+			ui.PrimaryButton("Save").Disabled(func() bool { return e.Busy.Get() }).OnClick(p.SaveRepo)
+			ui.Button("Test connection").Disabled(func() bool { return e.Busy.Get() || e.ID == "" }).OnClick(p.testRepo)
+			ui.Button("Initialize source").Disabled(func() bool { return e.Busy.Get() || e.ID == "" }).OnClick(p.initRepo)
+			ui.Button("Delete").Disabled(func() bool { return e.Busy.Get() || e.ID == "" }).OnClick(func() {
+				p.confirmRepoDelete.Set(true)
+			})
 		})
-		if e.Busy {
-			ui.Progress(c, -1).Label("Working")
-		}
-		if e.Status != "" {
-			ui.Text(c, e.Status).FontSize(12).TextColor(t.TextMuted)
-		}
+		ui.Show(func() bool { return e.Busy.Get() }, func() {
+			ui.ProgressBar(-1).Label("Working").Style(styles.ProgressMedium)
+		})
+		ui.Show(func() bool { return e.Status.Get() != "" }, func() {
+			ui.Text(e.Status).Style(styles.Status)
+		})
 	})
 }
 

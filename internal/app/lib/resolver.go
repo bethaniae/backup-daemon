@@ -18,7 +18,7 @@ type repositoryResolver struct {
 
 func NewRepositoryResolver(store *config.Store, secrets secretStore) repositoryResolver {
 	return repositoryResolver{
-		store: store,
+		store:   store,
 		secrets: secrets,
 	}
 }

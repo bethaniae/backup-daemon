@@ -31,6 +31,21 @@ type Services struct {
 	Resolver repositoryResolver
 	Host     *UiHost
 	Status   *AppRuntime
+
+	// onConfigChanged tells the shell that config.json changed, so views
+	// that read the whole config can be made again from the new snapshot.
+	onConfigChanged func()
 }
 
 func (s *Services) Config() config.Config { return s.Store.Snapshot() }
+
+// SetConfigChanged registers the shell's hook for config.json changes.
+func (s *Services) SetConfigChanged(fn func()) { s.onConfigChanged = fn }
+
+// ConfigChanged calls the shell's hook, if any. Pages call it after they
+// save config.json. It is safe on a nil Services and on a headless one.
+func (s *Services) ConfigChanged() {
+	if s != nil && s.onConfigChanged != nil {
+		s.onConfigChanged()
+	}
+}

@@ -357,6 +357,23 @@ func (s *Service) Dump(ctx context.Context, repo Repository, snapshotID, path st
 	return nil
 }
 
+// sftpSSHOptions is passed to restic as -o sftp.args=... and becomes the
+// option list of the ssh restic runs for sftp: locations. Nothing here may
+// ever block on user input, and nothing may depend on remembered host keys:
+// the host machine is personal, its address may change, and a scheduled run
+// has nobody to answer a prompt.
+var sftpSSHOptions = strings.Join([]string{
+	"-oBatchMode=yes",                      // no password, passphrase or host-key prompts
+	"-oStrictHostKeyChecking=no",           // accept unknown and changed host keys
+	"-oUserKnownHostsFile=" + os.DevNull,   // never read or write known_hosts
+	"-oGlobalKnownHostsFile=" + os.DevNull, // ignore system known_hosts too
+	"-oLogLevel=ERROR",                     // silence "Permanently added ..." noise on stderr
+	"-oConnectTimeout=10",                  // fail fast when the host is unreachable
+	"-oConnectionAttempts=1",
+	"-oServerAliveInterval=30", // spot a dead connection within ~90s
+	"-oServerAliveCountMax=3",  // instead of stalling mid-transfer
+}, " ")
+
 // buildCmdArgs returns the environment and global flags for a repository.
 // Passwords never appear in argv.
 func buildCmdArgs(repo Repository, cacheDir string, parent []string) (env, global []string) {
@@ -393,11 +410,15 @@ func buildCmdArgs(repo Repository, cacheDir string, parent []string) (env, globa
 			global = append(global, "--cacert", repo.CACertPath)
 		}
 	case BackendSFTP:
-		// Scheduled runs must not hang on a password or passphrase prompt.
-		// Host keys still come from the user's ~/.ssh/known_hosts: this app
-		// deliberately has no in-app host-key management.
+		// Scheduled runs must never block on a prompt or hang on a dead
+		// connection. Both ends are the user's own machines, so this app
+		// deliberately has no host-key management at all: ssh accepts any
+		// host key without consulting or writing known_hosts.
+		//
+		// restic rejects sftp.args together with sftp.command, so leave a
+		// user-supplied RESTIC_SFTP_COMMAND alone.
 		if envValue(env, "RESTIC_SFTP_COMMAND") == "" {
-			global = append(global, "-o", "sftp.args=-oBatchMode=yes")
+			global = append(global, "-o", "sftp.args="+sftpSSHOptions)
 		}
 	}
 	return env, global

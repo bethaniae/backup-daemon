@@ -8,89 +8,105 @@ import (
 
 	"github.com/bethaniae/backup-daemon/internal/app/components"
 	"github.com/bethaniae/backup-daemon/internal/app/lib"
+	"github.com/bethaniae/backup-daemon/internal/app/styles"
 	"github.com/bethaniae/backup-daemon/internal/config"
 	"github.com/bethaniae/backup-daemon/internal/scheduler"
 )
 
 type jobEditor struct {
-	ID       string
-	Name     string
-	RepoID   string
-	Excludes string
-	Tags     string
-	Schedule time.Time
-	Enabled  bool
-	Status   string
-	Busy     bool
-	Loaded   bool
+	ID     string
+	Loaded bool
+
+	Name     *ui.Signal[string]
+	RepoID   *ui.Signal[string]
+	Excludes *ui.Signal[string]
+	Tags     *ui.Signal[string]
+	Schedule *ui.Signal[time.Time]
+	Enabled  *ui.Signal[bool]
+	Status   *ui.Signal[string]
+	Busy     *ui.Signal[bool]
+}
+
+func newJobEditor() jobEditor {
+	return jobEditor{
+		Name:     newSignal(""),
+		RepoID:   newSignal(""),
+		Excludes: newSignal(""),
+		Tags:     newSignal(""),
+		Schedule: newSignal(defaultSchedule()),
+		Enabled:  newSignal(true),
+		Status:   newSignal(""),
+		Busy:     newSignal(false),
+	}
 }
 
 // JobsPage owns the Jobs screen: the backup job list, editor and
 // confirmation dialog. All fields are main-thread-only.
 type JobsPage struct {
 	svc *lib.Services
+	pageState
 
-	jobList ui.ListState
-	jobSel  int
+	jobSel *ui.Signal[string]
 
 	jobEditor jobEditor
 
-	confirmJobDelete bool
+	confirmJobDelete *ui.Signal[bool]
 }
 
 func NewJobsPage(svc *lib.Services) *JobsPage {
-	return &JobsPage{svc: svc, jobSel: -1}
+	return &JobsPage{
+		svc: svc, pageState: newPageState(),
+		jobSel:           newSignal(""),
+		jobEditor:        newJobEditor(),
+		confirmJobDelete: newSignal(false),
+	}
 }
 
-func (p *JobsPage) View(c *ui.Context, cfg config.Config) {
-	p.Ensure(cfg)
-	jobs := cfg.Jobs
+func (p *JobsPage) View(cfg config.Config) {
+	ensureOnMount(func() { p.Ensure(cfg) })
 
-	ui.Column(c).Fill().Padding(20).Gap(10).Children(func() {
-		components.PageTitle(c, "Jobs")
+	ui.Watch(func() string { return p.jobSel.Get() }, func(id, prev string) {
+		if id == "" || id == p.jobEditor.ID {
+			return
+		}
+		if j := cfg.FindJob(id); j != nil {
+			p.LoadJob(*j)
+			p.bump()
+		}
+	})
 
-		ui.Row(c).Grow(1).Gap(16).AlignItems(ui.Stretch).Children(func() {
-			ui.Column(c).Width(300).Gap(16).Children(func() {
-				// Rows take the height a List estimates before it has
-				// measured them, so the auto-sized scroll area keeps its
-				// height from the first frame and the button below it
-				// does not move once the rows are measured.
-				rowHeight := c.Theme().Space(8)
-				ui.Scroll(c).Children(func() {
-					if len(jobs) == 0 {
-						components.Muted(c, "No jobs yet.")
+	p.content(func() {
+		ui.Column().Style(styles.Page).Children(func() {
+			components.PageTitle("Jobs")
+
+			ui.Row().Style(styles.Split).Children(func() {
+				ui.Column().Style(styles.SidePane).Children(func() {
+					if len(cfg.Jobs) == 0 {
+						components.Muted("No jobs yet.")
 					} else {
-						p.jobList.Selected = &p.jobSel
-						p.jobList.Key = func(i int) any { return jobs[i].ID }
-						p.jobList.Label = func(i int) string { return jobs[i].Name }
-						if ui.List(c, &p.jobList, len(jobs), func(i int) {
-							ui.Row(c).Height(rowHeight).Padding(0, 8).AlignItems(ui.Center).Children(func() {
-								ui.Text(c, jobs[i].Name).SingleLine()
-							})
-						}).Changed() {
-							p.SelectJob(jobs[clampIndex(p.jobSel, len(jobs))])
-						}
+						ui.List(cfg.Jobs, func(j config.Job) string { return j.ID },
+							func(j config.Job, row ui.ListRow) {
+								ui.Row().Style(styles.Row).Children(func() {
+									ui.Text(j.Name).Style(styles.RowOneLine)
+								})
+							}).Select(p.jobSel).RowStyle(styles.RowHover).Style(styles.Bounded)
 					}
+					ui.Button("New job").OnClick(p.NewJob)
 				})
-				ui.Button(c, "New job").OnClick(p.NewJob)
-			})
 
-			ui.Scroll(c).Grow(1).Children(func() {
-				ui.Column(c).Gap(14).Children(func() {
-					p.jobForm(c, cfg)
+				ui.ScrollView().Style(styles.ScrollGrow).Children(func() {
+					ui.Column().Style(styles.Stack).Children(func() {
+						p.jobForm(cfg)
+					})
 				})
 			})
 		})
 	})
 
-	if p.confirmJobDelete {
-		switch ui.AlertDialog(c, &p.confirmJobDelete, "Delete this job?",
-			"The schedule and run history entry for this job are removed. Snapshots stay in the repository.",
-			"Cancel", "Delete") {
-		case 1:
-			p.DeleteJob()
-		}
-	}
+	ui.AlertDialog(p.confirmJobDelete, "Delete this job?",
+		"The schedule and run history entry for this job are removed. Snapshots stay in the repository.",
+		ui.AlertButton{Label: "Cancel"},
+		ui.AlertButton{Label: "Delete", Destructive: true, OnClick: p.DeleteJob})
 }
 
 // --- list / editor loading ----------------------------------------------
@@ -99,47 +115,42 @@ func (p *JobsPage) Ensure(cfg config.Config) {
 	// Jobs may have been removed, or moved, with a source deleted on the
 	// Sources page: keep the editor and the list choice together.
 	if p.jobEditor.Loaded && p.jobEditor.ID != "" {
-		found := -1
-		for i := range cfg.Jobs {
-			if cfg.Jobs[i].ID == p.jobEditor.ID {
-				found = i
-				break
-			}
-		}
-		if found < 0 {
-			p.jobEditor = jobEditor{}
-			p.jobSel = -1
-		} else {
-			p.jobSel = found
+		if cfg.FindJob(p.jobEditor.ID) == nil {
+			p.jobEditor = newJobEditor()
+			p.jobSel.Set("")
 		}
 	}
 
 	if len(cfg.Jobs) == 0 {
-		p.jobSel = -1
+		p.jobSel.Set("")
 		if !p.jobEditor.Loaded {
-			p.jobEditor = jobEditor{Loaded: true, Schedule: defaultSchedule(), Enabled: true}
+			p.jobEditor = newJobEditor()
+			p.jobEditor.Loaded = true
 		}
 	} else if !p.jobEditor.Loaded {
-		p.jobSel = clampIndex(p.jobSel, len(cfg.Jobs))
-		p.loadJob(cfg.Jobs[p.jobSel])
+		p.jobSel.Set(cfg.Jobs[0].ID)
+		p.LoadJob(cfg.Jobs[0])
+	} else if p.jobSel.Get() == "" && p.jobEditor.ID != "" {
+		p.jobSel.Set(p.jobEditor.ID)
 	}
 }
 
-func (p *JobsPage) loadJob(j config.Job) {
+func (p *JobsPage) LoadJob(j config.Job) {
 	now := time.Now()
-	p.jobEditor = jobEditor{
-		ID:       j.ID,
-		Name:     j.Name,
-		RepoID:   j.RepositoryID,
-		Excludes: strings.Join(j.Excludes, "\n"),
-		Tags:     strings.Join(j.Tags, ", "),
-		Schedule: time.Date(now.Year(), now.Month(), now.Day(), j.ScheduleTime.Hour, j.ScheduleTime.Minute, j.ScheduleTime.Second, 0, time.Local),
-		Enabled:  j.Enabled,
-		Loaded:   true,
-	}
+	e := &p.jobEditor
+	e.ID = j.ID
+	e.Name.Set(j.Name)
+	e.RepoID.Set(j.RepositoryID)
+	e.Excludes.Set(strings.Join(j.Excludes, "\n"))
+	e.Tags.Set(strings.Join(j.Tags, ", "))
+	e.Schedule.Set(time.Date(now.Year(), now.Month(), now.Day(), j.ScheduleTime.Hour, j.ScheduleTime.Minute, j.ScheduleTime.Second, 0, time.Local))
+	e.Enabled.Set(j.Enabled)
+	e.Status.Set("")
+	e.Busy.Set(false)
+	e.Loaded = true
 }
 
-func (p *JobsPage) SelectJob(j config.Job) { p.loadJob(j) }
+func (p *JobsPage) SelectJob(j config.Job) { p.LoadJob(j) }
 
 func (p *JobsPage) NewJob() {
 	cfg := p.svc.Config()
@@ -147,11 +158,13 @@ func (p *JobsPage) NewJob() {
 	if len(cfg.Repositories) > 0 {
 		repoID = cfg.Repositories[0].ID
 	}
-	p.jobSel = -1
-	p.jobEditor = jobEditor{
-		Loaded: true, Name: "Daily Backup", RepoID: repoID,
-		Schedule: defaultSchedule(), Enabled: true,
-	}
+	p.jobSel.Set("")
+	e := newJobEditor()
+	e.Loaded = true
+	e.Name.Set("Daily Backup")
+	e.RepoID.Set(repoID)
+	p.jobEditor = e
+	p.bump()
 }
 
 func (p *JobsPage) SaveJob() {
@@ -159,19 +172,19 @@ func (p *JobsPage) SaveJob() {
 	if !e.Loaded {
 		return
 	}
-	name := strings.TrimSpace(e.Name)
+	name := strings.TrimSpace(e.Name.Get())
 	if name == "" {
-		e.Status = "Job name is required."
+		e.Status.Set("Job name is required.")
 		return
 	}
-	if e.RepoID == "" {
-		e.Status = "Choose a source."
+	if e.RepoID.Get() == "" {
+		e.Status.Set("Choose a source.")
 		return
 	}
 	cfg := p.svc.Config()
-	repo := cfg.FindRepository(e.RepoID)
+	repo := cfg.FindRepository(e.RepoID.Get())
 	if repo == nil || strings.TrimSpace(repo.LocalPath) == "" {
-		e.Status = "Set the local copy folder on the source first."
+		e.Status.Set("Set the local copy folder on the source first.")
 		return
 	}
 	id := e.ID
@@ -179,10 +192,10 @@ func (p *JobsPage) SaveJob() {
 		id = config.NewID()
 		e.ID = id
 	}
-	excludes := lib.ParseList(e.Excludes, "\n")
-	tags := lib.ParseList(e.Tags, ",")
-	schedule := config.DayTime{Hour: e.Schedule.Hour(), Minute: e.Schedule.Minute(), Second: e.Schedule.Second()}
-	enabled := e.Enabled
+	excludes := lib.ParseList(e.Excludes.Get(), "\n")
+	tags := lib.ParseList(e.Tags.Get(), ",")
+	schedule := config.DayTime{Hour: e.Schedule.Get().Hour(), Minute: e.Schedule.Get().Minute(), Second: e.Schedule.Get().Second()}
+	enabled := e.Enabled.Get()
 
 	err := p.svc.Store.Update(func(c *config.Config) error {
 		j := c.FindJob(id)
@@ -191,7 +204,7 @@ func (p *JobsPage) SaveJob() {
 			j = &c.Jobs[len(c.Jobs)-1]
 		}
 		j.Name = name
-		j.RepositoryID = e.RepoID
+		j.RepositoryID = e.RepoID.Get()
 		j.Excludes = excludes
 		j.Tags = tags
 		j.ScheduleTime = schedule
@@ -199,18 +212,13 @@ func (p *JobsPage) SaveJob() {
 		return nil
 	})
 	if err != nil {
-		e.Status = "Save failed: " + err.Error()
+		e.Status.Set("Save failed: " + err.Error())
 		return
 	}
-	e.Status = "Saved."
-	cfg = p.svc.Config()
-	for i := range cfg.Jobs {
-		if cfg.Jobs[i].ID == id {
-			p.jobSel = i
-			break
-		}
-	}
-	p.svc.Host.Redraw()
+	e.Status.Set("Saved.")
+	p.jobSel.Set(id)
+	p.svc.ConfigChanged()
+	p.bump()
 }
 
 func (p *JobsPage) DeleteJob() {
@@ -230,27 +238,29 @@ func (p *JobsPage) DeleteJob() {
 		return nil
 	})
 	if err != nil {
-		e.Status = "Delete failed: " + err.Error()
+		e.Status.Set("Delete failed: " + err.Error())
 		return
 	}
-	p.jobEditor = jobEditor{}
-	p.jobSel = -1
+	p.jobEditor = newJobEditor()
+	p.jobSel.Set("")
+	p.svc.ConfigChanged()
 	p.Ensure(p.svc.Config())
-	p.svc.Host.Redraw()
+	p.bump()
 }
 
 func (p *JobsPage) RunJobNow() {
 	e := &p.jobEditor
 	if e.ID == "" {
-		e.Status = "Save the job first."
+		e.Status.Set("Save the job first.")
 		return
 	}
 	if p.svc.Sched.RunNow(e.ID) {
-		e.Busy = true
-		e.Status = "Running…"
+		e.Busy.Set(true)
+		e.Status.Set("Running…")
 	} else {
-		e.Status = "Already running, or the job no longer exists."
+		e.Status.Set("Already running, or the job no longer exists.")
 	}
+	p.bump()
 }
 
 // BackupStarted reflects scheduler events in the open job editor.
@@ -258,8 +268,9 @@ func (p *JobsPage) BackupStarted(job config.Job) {
 	if p.jobEditor.ID != job.ID {
 		return
 	}
-	p.jobEditor.Busy = true
-	p.jobEditor.Status = "Running…"
+	p.jobEditor.Busy.Set(true)
+	p.jobEditor.Status.Set("Running…")
+	p.bump()
 }
 
 // BackupFinished clears the busy flag on the open job editor.
@@ -267,59 +278,64 @@ func (p *JobsPage) BackupFinished(entry scheduler.RunEntry) {
 	if p.jobEditor.ID != entry.JobID {
 		return
 	}
-	p.jobEditor.Busy = false
+	p.jobEditor.Busy.Set(false)
 	if entry.Success {
-		p.jobEditor.Status = "Done."
+		p.jobEditor.Status.Set("Done.")
 	} else {
-		p.jobEditor.Status = "Failed: " + entry.Detail
+		p.jobEditor.Status.Set("Failed: " + entry.Detail)
 	}
+	p.bump()
 }
 
 // --- forms ---------------------------------------------------------------
 
-func (p *JobsPage) jobForm(c *ui.Context, cfg config.Config) {
+func (p *JobsPage) jobForm(cfg config.Config) {
 	e := &p.jobEditor
-	t := c.Theme()
-	ui.Column(c).Gap(8).Children(func() {
-		ui.Text(c, "Backup job").FontSize(16).Bold()
-		if !e.Loaded || (e.ID == "" && e.Name == "") {
-			components.Muted(c, "Choose a job on the left, or create one.")
+
+	ui.Column().Style(styles.StackTight).Children(func() {
+		ui.Text("Backup job").Style(styles.SectionTitle)
+		if !e.Loaded || (e.ID == "" && e.Name.Peek() == "") {
+			components.Muted("Choose a job on the left, or create one.")
 			return
 		}
-		ui.Form(c, func() {
-			ui.Field(c, "Name", func() { ui.TextInput(c, &e.Name).Placeholder("Job name") })
-			ui.Field(c, "Source", func() {
+		ui.Form(func() {
+			ui.Field("Name", func() {
+				ui.TextInput(e.Name).Placeholder("Job name")
+			})
+			ui.Field("Source", func() {
 				if len(cfg.Repositories) == 0 {
-					components.Muted(c, "Add a source first.")
+					components.Muted("Add a source first.")
 				} else {
-					components.RepoSelect(c, &e.RepoID, cfg.Repositories)
+					components.RepoSelect(e.RepoID, cfg.Repositories)
 				}
 			})
-			ui.Field(c, "Schedule", func() {
-				ui.Row(c).Gap(8).Children(func() {
-					ui.TimeInput(c, &e.Schedule).Label("Run daily at")
-					ui.Checkbox(c, &e.Enabled, "Enabled")
+			ui.Field("Schedule", func() {
+				ui.Row().Style(styles.ControlRow).Children(func() {
+					ui.TimeInput(e.Schedule).Label("Run daily at")
+					ui.Checkbox(e.Enabled, "Enabled")
 				})
 			})
-			ui.Field(c, "Excludes", func() {
-				ui.TextArea(c, &e.Excludes).Height(76).Placeholder("One path per line\n*.tmp\nnode_modules")
+			ui.Field("Excludes", func() {
+				ui.TextArea(e.Excludes).Placeholder("One path per line\n*.tmp\nnode_modules").Style(styles.ExcludesArea)
 			})
-			ui.Field(c, "Tags", func() {
-				ui.TextInput(c, &e.Tags).Placeholder("tag-a, tag-b")
+			ui.Field("Tags", func() {
+				ui.TextInput(e.Tags).Placeholder("tag-a, tag-b")
 			})
 		})
 
-		ui.Row(c).Gap(8).Children(func() {
-			ui.PrimaryButton(c, "Save").Disabled(e.Busy).OnClick(p.SaveJob)
-			ui.Button(c, "Run now").Disabled(e.Busy || e.ID == "").OnClick(p.RunJobNow)
-			ui.Button(c, "Delete").Disabled(e.Busy || e.ID == "").OnClick(func() { p.confirmJobDelete = true })
+		ui.Row().Style(styles.ControlRow).Children(func() {
+			ui.PrimaryButton("Save").Disabled(func() bool { return e.Busy.Get() }).OnClick(p.SaveJob)
+			ui.Button("Run now").Disabled(func() bool { return e.Busy.Get() || e.ID == "" }).OnClick(p.RunJobNow)
+			ui.Button("Delete").Disabled(func() bool { return e.Busy.Get() || e.ID == "" }).OnClick(func() {
+				p.confirmJobDelete.Set(true)
+			})
 		})
-		if e.Busy {
-			ui.Progress(c, -1).Label("Running")
-		}
-		if e.Status != "" {
-			ui.Text(c, e.Status).FontSize(12).TextColor(t.TextMuted)
-		}
+		ui.Show(func() bool { return e.Busy.Get() }, func() {
+			ui.ProgressBar(-1).Label("Running").Style(styles.ProgressMedium)
+		})
+		ui.Show(func() bool { return e.Status.Get() != "" }, func() {
+			ui.Text(e.Status).Style(styles.Status)
+		})
 	})
 }
 

@@ -51,17 +51,16 @@ func TestExplorerRendersSnapshotFiles(t *testing.T) {
 		}},
 	}
 	tree, root := buildExplorerTree(explorerNodes(), "/home/olyxz/Vault", nil, "My Source")
-	p := &ExplorerPage{
-		repoID:     "r1",
-		snapshots:  []restic.Snapshot{{ID: "s1", ShortID: "abc123", Time: time.Now()}},
-		snapID:     "s1",
-		snapRepo:   "r1",
-		tree:       tree,
-		rootName:   root,
-		entriesFor: "s1",
-		fileSel:    -1,
-	}
-	tt := ui.NewTester(func(c *ui.Context) { p.View(c, cfg) }, 1000, 700)
+	p := NewExplorerPage(nil, nil)
+	p.repoID.Set("r1")
+	p.snapshots = []restic.Snapshot{{ID: "s1", ShortID: "abc123", Time: time.Now()}}
+	p.snapID.Set("s1")
+	p.snapRepo = "r1"
+	p.tree = tree
+	p.rootName = root
+	p.entriesFor = "s1"
+	tt := ui.NewTester(func() { p.View(cfg) }, 1000, 700)
+	assertViewClean(t, tt)
 	for _, want := range []string{"Explorer", "My Source", "Vault", "docs", "notes.txt", "Open", "Download…", "2.0 KiB"} {
 		if !tt.HasText(want) {
 			t.Errorf("missing %q; texts: %q", want, tt.Texts())
@@ -79,18 +78,17 @@ func TestExplorerOpensDirectory(t *testing.T) {
 		}},
 	}
 	tree, root := buildExplorerTree(explorerNodes(), "/home/olyxz/Vault", nil, "My Source")
-	p := &ExplorerPage{
-		repoID:     "r1",
-		snapshots:  []restic.Snapshot{{ID: "s1", ShortID: "abc123", Time: time.Now()}},
-		snapID:     "s1",
-		snapRepo:   "r1",
-		tree:       tree,
-		rootName:   root,
-		entriesFor: "s1",
-		fileSel:    -1,
-	}
+	p := NewExplorerPage(nil, nil)
+	p.repoID.Set("r1")
+	p.snapshots = []restic.Snapshot{{ID: "s1", ShortID: "abc123", Time: time.Now()}}
+	p.snapID.Set("s1")
+	p.snapRepo = "r1"
+	p.tree = tree
+	p.rootName = root
+	p.entriesFor = "s1"
 	p.openDir("docs")
-	tt := ui.NewTester(func(c *ui.Context) { p.View(c, cfg) }, 1000, 700)
+	tt := ui.NewTester(func() { p.View(cfg) }, 1000, 700)
+	assertViewClean(t, tt)
 	for _, want := range []string{"docs", "a.txt"} {
 		if !tt.HasText(want) {
 			t.Errorf("missing %q; texts: %q", want, tt.Texts())

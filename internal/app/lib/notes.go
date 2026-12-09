@@ -8,4 +8,3 @@ func NotesValue(r config.Repository) string {
 	}
 	return *r.Notes
 }
-

@@ -77,8 +77,19 @@ func TestBuildCmdArgsSFTP(t *testing.T) {
 	if value(env, "RESTIC_REST_USERNAME") != "" {
 		t.Error("REST variables set for sftp")
 	}
-	if strings.Join(global, " ") != "-o sftp.args=-oBatchMode=yes" {
+	if strings.Join(global, " ") != "-o sftp.args="+sftpSSHOptions {
 		t.Errorf("global = %v", global)
+	}
+	for _, opt := range []string{
+		"-oBatchMode=yes",
+		"-oStrictHostKeyChecking=no",
+		"-oUserKnownHostsFile=" + os.DevNull,
+		"-oGlobalKnownHostsFile=" + os.DevNull,
+		"-oConnectTimeout=",
+	} {
+		if !strings.Contains(sftpSSHOptions, opt) {
+			t.Errorf("sftpSSHOptions missing %q: %s", opt, sftpSSHOptions)
+		}
 	}
 
 	_, global = buildCmdArgs(Repository{Location: "sftp:user@host:/repo"}, "", []string{"RESTIC_SFTP_COMMAND=ssh"})

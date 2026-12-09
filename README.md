@@ -8,9 +8,10 @@ and no .NET runtime.
 **Platforms:** Windows (x64) and Linux (x64).
 
 The application is written in Go with [MyGo](https://github.com/egoist/mygo)
-native UI. It replaces the previous C#/Avalonia app; the C# source has been
-removed, and earlier releases remain available for rollback (see
-[Migrating from the C# app](#migrating-from-the-c-app)).
+1.0 native UI, whose retained, signal-driven views last as long as the window
+and update only what reads a changed signal. It replaces the previous
+C#/Avalonia app; the C# source has been removed, and earlier releases remain
+available for rollback (see [Migrating from the C# app](#migrating-from-the-c-app)).
 
 ## Features
 
@@ -57,6 +58,10 @@ go run .
 # Unit tests and the race detector
 go test ./...
 go test -race ./...
+
+# Go checks, and the native UI's retained-view checks
+go vet ./...
+go tool mygo vet .
 
 # Build Linux and Windows release artifacts
 go tool mygo build -platform linux/amd64,windows/amd64
@@ -125,12 +130,31 @@ Repository backends are inferred from `Location`:
 | Prefix | Backend | Credentials |
 |---|---|---|
 | `rest:` | rest-server | `RESTIC_REST_USERNAME` / `RESTIC_REST_PASSWORD`, optional `--cacert` |
-| `sftp:` | SSH | the user's `~/.ssh`; batch mode, no in-app host-key management |
+| `sftp:` | SSH | the user's `~/.ssh` keys; host keys ignored (see below) |
 | `s3:` | S3-compatible | environment pass-through |
 | `rclone:` | rclone | rclone config/environment |
 | a path | local | none |
 
 Passwords are never put in `argv`; they go through the process environment.
+
+For `sftp:` locations the app passes its own options to the `ssh` restic runs
+(`-o sftp.args=...`), tuned for two personal machines with a roaming address:
+
+- `BatchMode=yes` — never prompt for a password, passphrase or confirmation.
+- `StrictHostKeyChecking=no`, `UserKnownHostsFile=/dev/null`,
+  `GlobalKnownHostsFile=/dev/null` — accept any host key without consulting or
+  writing `known_hosts`, so new connections are accepted by default and an IP
+  change can never fail the run. (Windows builds use `NUL`.)
+- `LogLevel=ERROR` — no "Permanently added ..." noise on stderr.
+- `ConnectTimeout=10`, `ConnectionAttempts=1` — an unreachable host fails the
+  run within seconds instead of stalling.
+- `ServerAliveInterval=30`, `ServerAliveCountMax=3` — a dead connection is
+  detected within ~90 seconds instead of hanging mid-transfer.
+
+Authentication still comes from the user's own `~/.ssh` (keys or agent), and a
+custom `RESTIC_SFTP_COMMAND` is left untouched: restic rejects `sftp.args`
+together with `sftp.command`, so the options above only apply to the default
+`ssh` command.
 
 ## Remote backend
 
@@ -147,6 +171,7 @@ backup-daemon/
   resources/              icon, tray icon, ducky spritesheet
   internal/
     app/                  shell, page controllers, lifecycle, tray, native views
+    app/styles/           the single native-UI style cheatsheet
     config/               config.json schema, migration, data paths
     restic/               restic subprocess wrapper and JSON streaming
     scheduler/            60-second ticker, per-job locks, run history
@@ -155,12 +180,18 @@ backup-daemon/
     version/              build/packaged version
 ```
 
-The UI is immediate-mode native UI: `app.App` is the composition root that
-wires services, owns the window/tray and routes navigation. Each screen owns its
-own editor and list state in a page controller (`sourcesPage`, `backupsPage`,
-`settingsPage`); view functions build the window from that state. Long work runs
-in goroutines and marshals updates through `Window.Update`. The scheduler owns
+The UI is MyGo 1.0's retained native UI: `app.App` is the composition root that
+wires services, owns the window/tray and routes navigation through a signal.
+Each screen owns its page state in signals and a page controller
+(`SourcesPage`, `BackupsPage`, `SettingsPage`); its view functions run once and
+bind to those signals, remounting only the structure that changes. Long work
+runs in goroutines and posts updates through `Window.Update`; the scheduler owns
 exactly one in-flight run per job.
+
+All native-UI look and layout bundles live in `internal/app/styles`: pages and
+components write `.Style(styles.Page)`, `.Style(styles.SelectTrigger)` and so on
+instead of spelling attributes out. A one-off override stays at the call site
+and wins over the bundle, as later attributes do: `.Style(styles.Page, s.Gap(18))`.
 
 ### Rendering on Linux
 
@@ -171,12 +202,23 @@ animation pauses when the window is not focused.
 
 ## Releases
 
-- [`.github/workflows/release.yml`](.github/workflows/release.yml) builds Linux
-  and Windows artifacts on a `v*` tag, sets the version from the tag, and
-  uploads them with checksums.
-- [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs vet, unit tests,
-  the race detector, cross-builds, Linux packaging, and restic/rest-server
-  integration tests.
+Push a tag such as `v1.6.0` to publish a release. The tag must start with `v`
+followed by a version; the workflow writes that version into `mygo.json` for
+the build.
+
+- [`.github/workflows/release.yml`](.github/workflows/release.yml) stamps the
+  version from the tag, re-runs vet, the unit tests, and the race detector,
+  builds Linux and Windows artifacts with MyGo, verifies that the Linux binary
+  reports the tag version and that the NSIS installer exists, writes
+  `SHA256SUMS`, and publishes the GitHub release.
+- [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs vet and the unit
+  tests on Linux and Windows, the race detector on Linux, cross-compiles the
+  Windows and Linux arm64 targets, builds and verifies the Linux packages and
+  the Windows installer, and runs the restic/rest-server integration tests.
+
+Release assets are the Linux `.deb`, `.rpm`, `.tar.gz` with `install.sh`,
+`PKGBUILD`, the Windows executable and per-user setup executable, and
+`SHA256SUMS`.
 
 ## Migrating from the C# app
 

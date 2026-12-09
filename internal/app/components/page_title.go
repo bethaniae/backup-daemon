@@ -1,7 +1,11 @@
 package components
 
-import "github.com/egoist/mygo/ui"
+import (
+	"github.com/egoist/mygo/ui"
 
-func PageTitle(c *ui.Context, title string) {
-	ui.Text(c, title).FontSize(22).Bold()
+	"github.com/bethaniae/backup-daemon/internal/app/styles"
+)
+
+func PageTitle(title string) {
+	ui.Text(title).Style(styles.PageTitle)
 }
