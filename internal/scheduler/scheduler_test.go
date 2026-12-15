@@ -493,6 +493,133 @@ func TestRestartSkipsCompletedSlotSameDay(t *testing.T) {
 	s2.Stop()
 }
 
+func TestStopRejectsLaunchesWhileStoppingAndAllowsRestart(t *testing.T) {
+	cfg := baseConfig()
+	cfg.Jobs = append(cfg.Jobs, config.Job{
+		ID: "job2", Name: "Other", RepositoryID: "repo",
+		Enabled: true, ScheduleTime: config.NewDayTime(9, 0),
+	})
+	release := make(chan struct{})
+	runner := &fakeRunner{started: make(chan struct{}, 1), fn: func(int32) (restic.BackupResult, error) {
+		<-release
+		return restic.BackupResult{}, nil
+	}}
+	s, _ := newTestScheduler(cfg, runner, &fakeNotifier{})
+	if !s.RunNow("job") {
+		t.Fatal("manual run did not start")
+	}
+	select {
+	case <-runner.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("run did not start")
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		s.Stop()
+		close(stopped)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		s.mu.Lock()
+		stopping := s.state == stateStopping
+		s.mu.Unlock()
+		if stopping {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("scheduler did not enter stopping state")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if s.RunNow("job2") {
+		t.Fatal("RunNow launched while scheduler was stopping")
+	}
+	if s.Start(context.Background()) {
+		t.Fatal("Start succeeded while scheduler was stopping")
+	}
+	close(release)
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop did not finish after cancellation")
+	}
+	if s.RunNow("job") {
+		t.Fatal("RunNow launched after Stop")
+	}
+	if !s.Start(context.Background()) {
+		t.Fatal("cleanly stopped scheduler could not be restarted")
+	}
+	if s.Start(context.Background()) {
+		t.Fatal("second Start succeeded while already running")
+	}
+	s.Stop()
+	s.Stop() // idempotent
+}
+
+func TestConcurrentStopRunNowAndTick(t *testing.T) {
+	cfg := baseConfig()
+	runner := &fakeRunner{fn: func(int32) (restic.BackupResult, error) {
+		time.Sleep(time.Millisecond)
+		return restic.BackupResult{}, nil
+	}}
+	s, _ := newTestScheduler(cfg, runner, &fakeNotifier{})
+	now := time.Date(2025, 1, 2, 9, 0, 0, 0, time.Local)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				s.RunNow("job")
+				if j%4 == 0 {
+					s.tick(now)
+				}
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		time.Sleep(time.Millisecond)
+		s.Stop()
+	}()
+	wg.Wait()
+	s.Stop()
+	if s.RunNow("job") {
+		t.Fatal("RunNow accepted after concurrent Stop")
+	}
+}
+
+func TestStartedCallbackRunsOffTickerGoroutine(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	runner := &fakeRunner{}
+	s, _ := newTestScheduler(baseConfig(), runner, &fakeNotifier{})
+	s.events.Started = func(config.Job) {
+		close(started)
+		<-release
+	}
+	done := make(chan struct{})
+	go func() {
+		s.tick(time.Date(2025, 1, 2, 9, 0, 0, 0, time.Local))
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("tick blocked on Events.Started")
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Events.Started did not run")
+	}
+	close(release)
+	waitIdle(t, s, "job")
+	s.Stop()
+}
+
 type testError string
 
 func (e testError) Error() string { return string(e) }

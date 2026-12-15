@@ -4,6 +4,7 @@ package app
 import (
 	"context"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -33,6 +34,12 @@ type App struct {
 	quitting bool
 	ctx      context.Context
 	cancel   context.CancelFunc
+
+	stopMu            sync.Mutex
+	stopStarted       bool
+	stopDone          chan struct{}
+	shutdownDone      bool
+	shutdownInitiated bool
 
 	// The shell's retained state. Views bind to these signals; handlers and
 	// scheduler events change them, and only what reads them updates.
@@ -147,13 +154,53 @@ func (a *App) Start() {
 }
 
 // Stop cancels page work and shuts down the scheduler and its restic
-// subprocesses before the process exits.
+// subprocesses before the process exits. It is idempotent; concurrent callers
+// wait for the same shutdown to finish.
 func (a *App) Stop() {
+	a.stopMu.Lock()
+	if a.stopDone == nil {
+		a.stopDone = make(chan struct{})
+	}
+	done := a.stopDone
+	if a.stopStarted {
+		a.stopMu.Unlock()
+		<-done
+		return
+	}
+	a.stopStarted = true
+	a.stopMu.Unlock()
+
 	if a.cancel != nil {
 		a.cancel()
 	}
-	a.Sched.Stop()
-	a.Services.StopWork(5 * time.Second)
+	if a.Sched != nil {
+		a.Sched.Stop()
+	}
+	if a.Services != nil {
+		a.Services.StopWork(5 * time.Second)
+	}
+
+	a.stopMu.Lock()
+	a.shutdownDone = true
+	close(done)
+	a.stopMu.Unlock()
+}
+
+// beginShutdown claims responsibility for starting an asynchronous shutdown.
+func (a *App) beginShutdown() bool {
+	a.stopMu.Lock()
+	defer a.stopMu.Unlock()
+	if a.shutdownInitiated {
+		return false
+	}
+	a.shutdownInitiated = true
+	return true
+}
+
+func (a *App) shutdownComplete() bool {
+	a.stopMu.Lock()
+	defer a.stopMu.Unlock()
+	return a.shutdownDone
 }
 
 // Paths expose the app-data locations (used by main's logging).
@@ -183,8 +230,8 @@ func (a *App) publishStatus() {
 
 func (a *App) onBackupStarted(job config.Job) {
 	a.Status.Started(job)
-	a.setTrayToolTip(a.Status.Snapshot())
 	a.uiUpdate(func() {
+		a.setTrayToolTip(a.Status.Snapshot())
 		a.jobs.BackupStarted(job)
 		a.status.Set(a.Status.Snapshot())
 	})
@@ -198,8 +245,8 @@ func (a *App) onBackupProgress(job config.Job, p restic.Progress) {
 
 func (a *App) onBackupFinished(entry scheduler.RunEntry) {
 	a.Status.Finished(entry)
-	a.setTrayToolTip(a.Status.Snapshot())
 	a.uiUpdate(func() {
+		a.setTrayToolTip(a.Status.Snapshot())
 		a.jobs.BackupFinished(entry)
 		// The snapshot lists on the Backups and Explorer pages are now stale.
 		a.backups.Invalidate()
@@ -211,8 +258,10 @@ func (a *App) onBackupFinished(entry scheduler.RunEntry) {
 
 func (a *App) onBackupIdle(job config.Job) {
 	a.Status.Idle(job)
-	a.setTrayToolTip(a.Status.Snapshot())
-	a.publishStatus()
+	a.uiUpdate(func() {
+		a.setTrayToolTip(a.Status.Snapshot())
+		a.status.Set(a.Status.Snapshot())
+	})
 }
 
 func (a *App) setTrayToolTip(state lib.RuntimeState) {

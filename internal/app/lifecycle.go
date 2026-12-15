@@ -34,10 +34,28 @@ func Run(log *slog.Logger) error {
 	mygo.App.OnWindowAllClosed(func() {
 		// The tray keeps the app alive.
 	})
-	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
-		if a != nil {
+	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
+		if a == nil {
+			return
+		}
+		if e.SessionEnding {
+			// The OS may end the process as soon as this returns, so the
+			// work has to be synchronous (and bounded by Stop's timeouts).
 			a.quitting = true
 			a.Stop()
+			return
+		}
+		if a.shutdownComplete() {
+			return
+		}
+		// Do the wait and cancellation off the UI thread so tray callbacks
+		// and painting cannot deadlock with shutdown. Quit again once clean.
+		e.PreventDefault()
+		if a.beginShutdown() {
+			go func() {
+				a.Stop()
+				mygo.App.Quit()
+			}()
 		}
 	})
 	mygo.App.OnActivate(func(hasVisibleWindows bool) {

@@ -55,6 +55,15 @@ type Events struct {
 	Idle     func(job config.Job)
 }
 
+type lifecycleState int
+
+const (
+	stateNew lifecycleState = iota
+	stateRunning
+	stateStopping
+	stateStopped
+)
+
 // Scheduler owns the timer and per-job running guards.
 type Scheduler struct {
 	store   Store
@@ -67,14 +76,19 @@ type Scheduler struct {
 	interval time.Duration
 	now      func() time.Time
 
+	// mu protects the running map, lifecycle state, context and WaitGroup
+	// Add/Wait ordering. launch adds to wg while holding mu; Stop changes the
+	// state under mu before waiting, so no Add can race a Wait.
 	mu      sync.Mutex
 	running map[string]bool
 
 	paused atomic.Bool
 
-	ctx    context.Context
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	state    lifecycleState
+	ctx      context.Context
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup
+	stopDone chan struct{}
 }
 
 // Options configures a Scheduler.
@@ -105,45 +119,92 @@ func New(opts Options) *Scheduler {
 	if now == nil {
 		now = time.Now
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Scheduler{
 		store: opts.Store, runner: opts.Runner, notify: opts.Notifier,
 		resolve: opts.Resolver, events: opts.Events, log: log,
 		interval: interval, now: now, running: map[string]bool{},
-		ctx: context.Background(),
+		state: stateNew, ctx: ctx, cancel: cancel,
 	}
 }
 
-// Start begins the timer with an immediate first tick.
-func (s *Scheduler) Start(parent context.Context) {
-	if s.cancel != nil {
-		return
+// Start begins the timer with an immediate first tick. It reports false when
+// the scheduler is already running, stopping, or did not finish a previous
+// stop in time. A scheduler stopped cleanly can be started again.
+func (s *Scheduler) Start(parent context.Context) bool {
+	s.mu.Lock()
+	if s.state != stateNew && s.state != stateStopped {
+		s.mu.Unlock()
+		return false
 	}
-	s.ctx, s.cancel = context.WithCancel(parent)
-	s.wg.Go(func() {
+	oldCancel := s.cancel
+	ctx, cancel := context.WithCancel(parent)
+	s.ctx = ctx
+	s.cancel = cancel
+	s.state = stateRunning
+	s.wg.Add(1)
+	s.mu.Unlock()
+	if oldCancel != nil {
+		oldCancel()
+	}
+	go func() {
+		defer s.wg.Done()
 		s.tick(s.now())
 		ticker := time.NewTicker(s.interval)
 		defer ticker.Stop()
 		for {
 			select {
-			case <-s.ctx.Done():
+			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				if ctx.Err() != nil {
+					return
+				}
 				s.tick(s.now())
 			}
 		}
-	})
+	}()
+	return true
 }
 
-// Stop interrupts running backups and stops the timer.
+// Stop interrupts running backups and stops the timer. It is safe to call
+// concurrently with Start, RunNow and tick, and is bounded: if work does not
+// finish within the timeout the scheduler stays in the stopping state and
+// refuses new launches (and Start) until the old work has actually ended.
 func (s *Scheduler) Stop() {
-	if s.cancel != nil {
-		s.cancel()
+	s.mu.Lock()
+	switch s.state {
+	case stateStopped:
+		s.mu.Unlock()
+		return
+	case stateStopping:
+		done := s.stopDone
+		s.mu.Unlock()
+		s.waitStop(done)
+		return
 	}
+	cancel := s.cancel
+	s.cancel = nil
+	s.state = stateStopping
 	done := make(chan struct{})
+	s.stopDone = done
+	s.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
 	go func() {
 		s.wg.Wait()
+		s.mu.Lock()
+		s.state = stateStopped
+		s.stopDone = nil
 		close(done)
+		s.mu.Unlock()
 	}()
+	s.waitStop(done)
+}
+
+func (s *Scheduler) waitStop(done <-chan struct{}) {
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
@@ -200,6 +261,13 @@ func (s *Scheduler) RunNow(jobID string) bool {
 
 // tick runs the schedule for the current local time.
 func (s *Scheduler) tick(now time.Time) {
+	s.mu.Lock()
+	ctx := s.ctx
+	state := s.state
+	s.mu.Unlock()
+	if state == stateStopping || state == stateStopped || ctx == nil || ctx.Err() != nil {
+		return
+	}
 	if s.paused.Load() {
 		return
 	}
@@ -207,6 +275,9 @@ func (s *Scheduler) tick(now time.Time) {
 	cfg := s.store.Snapshot()
 	slotDate := local.Format("2006-01-02")
 	for _, job := range cfg.Jobs {
+		if ctx.Err() != nil {
+			return
+		}
 		if !job.Enabled {
 			continue
 		}
@@ -230,20 +301,31 @@ func ranScheduledSlot(job config.Job, slotDate string) bool {
 
 func (s *Scheduler) launch(job config.Job, manual bool, slotDate string) bool {
 	s.mu.Lock()
+	if s.state == stateStopping || s.state == stateStopped {
+		s.mu.Unlock()
+		return false
+	}
+	if s.ctx == nil || s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return false
+	}
 	if s.running[job.ID] {
 		s.mu.Unlock()
 		return false
 	}
 	s.running[job.ID] = true
+	ctx := s.ctx
+	s.wg.Add(1)
 	s.mu.Unlock()
 
-	if s.events.Started != nil {
-		s.events.Started(job)
-	}
-	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		s.run(job, manual, slotDate)
+		// Events.Started runs in the job goroutine, not on the ticker: a
+		// slow or main-thread-bound callback must not stall scheduling.
+		if ctx.Err() == nil && s.events.Started != nil {
+			s.events.Started(job)
+		}
+		s.run(ctx, job, manual, slotDate)
 		s.mu.Lock()
 		delete(s.running, job.ID)
 		s.mu.Unlock()
@@ -254,7 +336,7 @@ func (s *Scheduler) launch(job config.Job, manual bool, slotDate string) bool {
 	return true
 }
 
-func (s *Scheduler) run(job config.Job, manual bool, slotDate string) {
+func (s *Scheduler) run(ctx context.Context, job config.Job, manual bool, slotDate string) {
 	started := s.now()
 	cfg := s.store.Snapshot()
 	repoCfg := cfg.FindRepository(job.RepositoryID)
@@ -308,7 +390,7 @@ func (s *Scheduler) run(job config.Job, manual bool, slotDate string) {
 		if s.events.Finished != nil {
 			s.events.Finished(entry)
 		}
-		if s.notify != nil && s.ctx.Err() == nil {
+		if s.notify != nil && ctx.Err() == nil {
 			title, body := syncMessage(job, repoName, success, detail, manual)
 			s.notify.Show(title, body, !success)
 		}
@@ -342,20 +424,20 @@ func (s *Scheduler) run(job config.Job, manual bool, slotDate string) {
 			s.events.Progress(job, p)
 		}
 	}
-	result, err := s.runner.Backup(s.ctx, repo, restic.BackupJob{
+	result, err := s.runner.Backup(ctx, repo, restic.BackupJob{
 		LocalPath: repoCfg.LocalPath,
 		Excludes:  job.Excludes,
 		Tags:      job.Tags,
 	}, progress)
 	if err != nil {
 		detail := err.Error()
-		if s.ctx.Err() != nil {
+		if ctx.Err() != nil {
 			detail = "Backup cancelled."
 		}
 		finish(false, detail, result.BytesAdded)
 		return
 	}
-	if s.ctx.Err() != nil {
+	if ctx.Err() != nil {
 		// Cancelled during shutdown: never treat a late result as a
 		// successful scheduled completion for the slot.
 		finish(false, "Backup cancelled.", result.BytesAdded)
