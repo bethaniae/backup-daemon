@@ -374,6 +374,65 @@ func TestExplorerRepoSwitchDuringLoadEndsOnSelectedSnapshot(t *testing.T) {
 	}
 }
 
+func TestExplorerInvalidateReloadsSnapshots(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture")
+	}
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state")
+	if err := os.MkdirAll(state, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(dir, "restic")
+	body := `#!/bin/sh
+case "$1" in
+  snapshots) cat "$STATE/snapshots" 2>/dev/null || echo '[]';;
+  ls) echo '{"path":"/data/a.txt","type":"file","size":1}';;
+esac
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sec := &memSecrets{}
+	store, err := config.Open(dir, sec, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = sec.Set(config.RepoPasswordKey("r1"), "pw")
+	if err := store.Update(func(c *config.Config) error {
+		c.Repositories = append(c.Repositories, config.Repository{
+			ID: "r1", Name: "One", LocalPath: "/data", Location: "/repo1",
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resticSvc := restic.New(script, filepath.Join(dir, "cache"))
+	resticSvc.ParentEnv = append(os.Environ(), "STATE="+state)
+	svc := &lib.Services{
+		Store: store, Restic: resticSvc, Secrets: sec,
+		Paths: store.Paths(), Host: &lib.UiHost{}, Status: &lib.AppRuntime{},
+	}
+	svc.Resolver = lib.NewRepositoryResolver(store, sec)
+
+	writeStateFile(t, filepath.Join(state, "snapshots"), `[{"id":"s1","short_id":"s1","time":"2025-01-01T00:00:00Z","paths":["/data"]}]`)
+	p := NewExplorerPage(svc, nil)
+	p.repoID.Set("r1")
+	p.Ensure(svc.Config())
+	waitBackups(t, svc, func() bool {
+		return len(p.snapshots) == 1 && p.snapshots[0].ID == "s1"
+	})
+
+	// A finished backup adds a snapshot; after Invalidate the next Ensure
+	// must reload rather than keep the stale list.
+	writeStateFile(t, filepath.Join(state, "snapshots"), `[{"id":"s2","short_id":"s2","time":"2025-01-02T00:00:00Z","paths":["/data"]}]`)
+	p.Invalidate()
+	p.Ensure(svc.Config())
+	waitBackups(t, svc, func() bool {
+		return len(p.snapshots) == 1 && p.snapshots[0].ID == "s2" && p.snapID.Peek() == "s2"
+	})
+}
+
 func TestExplorerOpensDirectory(t *testing.T) {
 	cfg := config.Config{
 		Repositories: []config.Repository{{

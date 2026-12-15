@@ -50,6 +50,7 @@ type BackupsPage struct {
 type pendingRestore struct {
 	gen        int
 	repo       config.Repository
+	repoID     string
 	snapshotID string
 	shortID    string
 	target     string
@@ -119,21 +120,17 @@ func (p *BackupsPage) View(cfg config.Config) {
 			}
 
 			ui.Row().Style(styles.Toolbar).Children(func() {
-				components.RepoSelect(p.repoID, repos).Style(styles.RepoWide)
+				components.RepoSelect(p.repoID, repos).Style(styles.RepoWide).
+					Disabled(func() bool { return p.snapBusy })
 				ui.Button("Pull a copy (restore)").
-					Disabled(func() bool { return p.snapBusy || p.snapSel.Get() == "" }).
+					Disabled(func() bool { return p.snapBusy || p.snapLoading || p.snapSel.Get() == "" }).
 					OnClick(p.restoreSelected)
 				ui.Show(func() bool { return p.restoreCancel != nil }, func() {
 					ui.Button("Cancel").OnClick(p.cancelRestore)
 				})
-				ui.Button("Refresh").Disabled(func() bool { return p.snapBusy }).OnClick(func() {
-					p.snapRepoLoaded = ""
-					p.status.Set("")
-					p.bump()
-					p.Ensure(p.svc.Config())
-				})
-				ui.Show(func() bool { return p.snapBusy }, func() {
-					ui.ProgressBar(-1).Label("Loading").Style(styles.ProgressSmall)
+				ui.Button("Refresh").Disabled(func() bool { return p.snapBusy || p.snapLoading }).OnClick(p.Refresh)
+				ui.Show(func() bool { return p.snapBusy || p.snapLoading }, func() {
+					ui.ProgressBar(-1).Label("Working").Style(styles.ProgressSmall)
 				})
 				ui.Show(func() bool { return p.status.Get() != "" }, func() {
 					ui.Text(p.status).Style(styles.Status)
@@ -176,7 +173,9 @@ func (p *BackupsPage) View(cfg config.Config) {
 								}
 								ui.Text(lib.HumanBytes(size)).Style(styles.TableCell)
 							}
-						}).Select(p.snapSel).Style(styles.Bounded)
+						}).Select(p.snapSel).
+						Disabled(func() bool { return p.snapBusy }).
+						Style(styles.Bounded)
 				})
 
 				ui.Column().Style(styles.DetailPane).Children(func() {
@@ -215,45 +214,77 @@ func (p *BackupsPage) Ensure(cfg config.Config) {
 		p.repoID.Set(id)
 		p.clearRepo()
 	}
-	if p.snapRepoLoaded != id && !p.snapLoading {
+	if p.snapRepoLoaded != id && !p.snapLoading && !p.snapBusy {
 		p.loadSnapshots(id)
 	}
 }
 
 // Invalidate marks the snapshot list stale, e.g. after a backup finished.
+// Any in-flight snapshot or contents load for the old list is invalidated.
 func (p *BackupsPage) Invalidate() {
+	p.snapGen++
+	p.snapLoading = false
 	p.snapRepoLoaded = ""
+	p.invalidateContents()
 	p.bump()
 }
 
-func (p *BackupsPage) clearRepo() {
-	p.snapGen++
-	p.snapLoading = false
-	p.snapBusy = false
-	p.snapshots = nil
-	p.snapSel.Set("")
+// Refresh reloads the snapshot list, dropping any in-flight load.
+func (p *BackupsPage) Refresh() {
+	p.Invalidate()
+	p.status.Set("")
+	p.Ensure(p.svc.Config())
+	p.bump()
+}
+
+// invalidateContents stops accepting results from an in-flight contents load.
+func (p *BackupsPage) invalidateContents() {
 	p.contentsGen++
 	p.contentsLoading = false
-	p.contents = nil
 	p.contentsFor = ""
+}
+
+// clearContents resets the visible contents list and invalidates in-flight loads.
+func (p *BackupsPage) clearContents() {
+	p.invalidateContents()
+	p.contents = nil
 	p.contentSel.Set("")
-	p.snapRepoLoaded = ""
+}
+
+// cancelActiveRestore cancels a pending or running restore and clears its
+// busy state. The generation bump makes any late completion a no-op.
+func (p *BackupsPage) cancelActiveRestore() {
+	p.restoreGen++
+	if p.restoreCancel != nil {
+		p.restoreCancel()
+		p.restoreCancel = nil
+	}
 	if p.pendingRestore != nil {
 		p.pendingRestore.cancel()
 		p.pendingRestore = nil
 		p.confirmRestore.Set(false)
 	}
+	p.snapBusy = false
+}
+
+func (p *BackupsPage) clearRepo() {
+	p.snapGen++
+	p.snapLoading = false
+	p.snapshots = nil
+	p.snapSel.Set("")
+	p.clearContents()
+	p.snapRepoLoaded = ""
+	p.cancelActiveRestore()
 	p.status.Set("")
 }
 
 func (p *BackupsPage) loadSnapshots(repoID string) {
 	cfg := p.svc.Config()
 	repo := cfg.FindRepository(repoID)
-	if repo == nil || p.snapLoading {
+	if repo == nil || p.snapLoading || p.snapBusy {
 		return
 	}
 	p.snapLoading = true
-	p.snapBusy = true
 	p.snapGen++
 	gen := p.snapGen
 	p.status.Set("Loading backups…")
@@ -276,22 +307,22 @@ func (p *BackupsPage) loadSnapshots(repoID string) {
 				return
 			}
 			p.snapLoading = false
-			p.snapBusy = false
-			p.snapRepoLoaded = repoID
 			if err != nil {
-				p.status.Set("Error: " + err.Error())
+				p.snapRepoLoaded = ""
 				p.snapshots = nil
 				p.snapSel.Set("")
+				p.clearContents()
+				p.status.Set("Error: " + err.Error())
 				p.bump()
 				return
 			}
+			p.snapRepoLoaded = repoID
 			sort.SliceStable(snaps, func(i, j int) bool { return snaps[i].Time.After(snaps[j].Time) })
 			p.snapshots = snaps
 			if len(snaps) == 0 {
 				p.status.Set("No backups yet.")
 				p.snapSel.Set("")
-				p.contents = nil
-				p.contentsFor = ""
+				p.clearContents()
 				p.bump()
 				return
 			}
@@ -299,7 +330,7 @@ func (p *BackupsPage) loadSnapshots(repoID string) {
 			if p.snapshotByID(p.snapSel.Peek()) == nil {
 				p.snapSel.Set(snaps[0].ID)
 			}
-			p.contentsFor = ""
+			p.invalidateContents()
 			p.bump()
 			p.loadContents()
 		})
@@ -320,6 +351,7 @@ func (p *BackupsPage) loadContents() {
 	repoCopy := *repo
 	snapshotID := snap.ID
 	p.contentsLoading = true
+	p.contentsFor = snapshotID
 	p.contentsGen++
 	gen := p.contentsGen
 	p.contents = nil
@@ -337,11 +369,14 @@ func (p *BackupsPage) loadContents() {
 			files, err = p.svc.Restic.ListContents(ctx, resolved, snapshotID)
 		}
 		p.svc.Host.Update(func() {
-			if gen != p.contentsGen {
+			if gen != p.contentsGen || snapshotID != p.snapSel.Peek() || repoID != p.repoID.Peek() {
 				return
 			}
 			p.contentsLoading = false
 			if err != nil {
+				p.contentsFor = ""
+				p.contents = nil
+				p.contentSel.Set("")
 				p.status.Set("Could not list contents: " + err.Error())
 				p.bump()
 				return
@@ -366,6 +401,9 @@ func (p *BackupsPage) snapshotByID(id string) *restic.Snapshot {
 }
 
 func (p *BackupsPage) restoreSelected() {
+	if p.snapBusy {
+		return
+	}
 	snap := p.snapshotByID(p.snapSel.Peek())
 	if snap == nil {
 		p.status.Set("Select a source and a backup.")
@@ -391,6 +429,10 @@ func (p *BackupsPage) restoreSelected() {
 
 	p.restoreGen++
 	gen := p.restoreGen
+	// Mark busy before the folder dialog opens so the restore button, source
+	// selector and snapshot list cannot start a second operation meanwhile.
+	p.snapBusy = true
+	p.bump()
 	p.svc.Go(func() {
 		target, err := p.svc.Host.ChooseFolder("Choose where to copy the backup", initial)
 		if err != nil {
@@ -398,12 +440,20 @@ func (p *BackupsPage) restoreSelected() {
 				if gen != p.restoreGen {
 					return
 				}
+				p.snapBusy = false
 				p.status.Set("Folder picker failed: " + err.Error())
 				p.bump()
 			})
 			return
 		}
 		if target == "" {
+			p.svc.Host.Update(func() {
+				if gen != p.restoreGen {
+					return
+				}
+				p.snapBusy = false
+				p.bump()
+			})
 			return
 		}
 		p.svc.Host.Update(func() {
@@ -441,15 +491,18 @@ func (p *BackupsPage) restoreTo(repo config.Repository, snapshotID, shortID, tar
 	p.restoreGen++
 	gen := p.restoreGen
 	ctx, cancel := context.WithCancel(p.svc.Context())
+	p.snapBusy = true
 	state, err := inspectRestoreTarget(target)
 	if err != nil {
 		cancel()
+		p.snapBusy = false
 		p.status.Set("Restore failed: " + err.Error())
 		p.bump()
 		return
 	}
 	pr := &pendingRestore{
-		gen: gen, repo: repo, snapshotID: snapshotID, shortID: shortID,
+		gen: gen, repo: repo, repoID: p.repoID.Peek(),
+		snapshotID: snapshotID, shortID: shortID,
 		target: target, ctx: ctx, cancel: cancel,
 	}
 	if state.Exists && !state.Empty {
@@ -489,6 +542,12 @@ func (p *BackupsPage) startRestore(pr *pendingRestore) {
 			if pr.gen != p.restoreGen {
 				return
 			}
+			// A late completion must never report status on another source.
+			if current := p.repoID.Peek(); current != "" && current != pr.repoID {
+				p.snapBusy = false
+				p.restoreCancel = nil
+				return
+			}
 			p.snapBusy = false
 			p.restoreCancel = nil
 			if err != nil {
@@ -522,8 +581,10 @@ func (p *BackupsPage) cancelPendingRestore() {
 		return
 	}
 	p.pendingRestore = nil
+	p.restoreGen++
 	pr.cancel()
 	p.confirmRestore.Set(false)
+	p.snapBusy = false
 	p.status.Set("Restore cancelled.")
 	p.bump()
 }

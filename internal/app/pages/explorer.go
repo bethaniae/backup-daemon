@@ -379,6 +379,16 @@ func (p *ExplorerPage) refresh(cfg config.Config) {
 	p.bump()
 }
 
+// Invalidate marks the snapshot list stale, e.g. after a backup finished, so
+// the next view mount or Ensure reloads it and drops any in-flight load.
+func (p *ExplorerPage) Invalidate() {
+	p.snapGen++
+	p.snapLoad = false
+	p.snapRepo = ""
+	p.status.Set("")
+	p.bump()
+}
+
 // --- navigation ----------------------------------------------------------
 
 func (p *ExplorerPage) openDir(rel string) {

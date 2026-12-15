@@ -16,6 +16,9 @@ type UiHost struct {
 	ctx *ui.Context
 	// mu serializes updates when there is no window (headless view tests).
 	mu sync.Mutex
+	// ChooseFolderFn and ChooseSaveFn override the native dialogs in tests.
+	ChooseFolderFn func(title, initial string) (string, error)
+	ChooseSaveFn   func(title, initial string) (string, error)
 }
 
 // Window returns the current window, which may be nil before startup or in
@@ -61,7 +64,11 @@ func (h *UiHost) Redraw() {
 }
 
 // ChooseFolder opens the native folder picker and returns "" when cancelled.
+// ChooseFolderFn, when set, overrides it (used by tests).
 func (h *UiHost) ChooseFolder(title, initial string) (string, error) {
+	if h.ChooseFolderFn != nil {
+		return h.ChooseFolderFn(title, initial)
+	}
 	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
 		Parent:            h.win,
 		Title:             title,
@@ -76,7 +83,11 @@ func (h *UiHost) ChooseFolder(title, initial string) (string, error) {
 }
 
 // ChooseSave opens the native save dialog and returns "" when cancelled.
+// ChooseSaveFn, when set, overrides it (used by tests).
 func (h *UiHost) ChooseSave(title, initial string) (string, error) {
+	if h.ChooseSaveFn != nil {
+		return h.ChooseSaveFn(title, initial)
+	}
 	return mygo.Dialog.Save(mygo.SaveDialogOptions{
 		Parent:      h.win,
 		Title:       title,

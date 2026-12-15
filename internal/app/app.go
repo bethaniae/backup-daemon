@@ -201,8 +201,9 @@ func (a *App) onBackupFinished(entry scheduler.RunEntry) {
 	a.setTrayToolTip(a.Status.Snapshot())
 	a.uiUpdate(func() {
 		a.jobs.BackupFinished(entry)
-		// The snapshots on the Backups page are now stale.
+		// The snapshot lists on the Backups and Explorer pages are now stale.
 		a.backups.Invalidate()
+		a.explorer.Invalidate()
 		a.configRev.Update(func(v int) int { return v + 1 })
 		a.status.Set(a.Status.Snapshot())
 	})
