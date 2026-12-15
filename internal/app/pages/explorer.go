@@ -3,6 +3,7 @@ package pages
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -443,17 +444,9 @@ func (p *ExplorerPage) download(item explorerItem) {
 		resolved, rerr := p.svc.Resolver.Resolve(repoCopy)
 		derr := rerr
 		if derr == nil {
-			var f *os.File
-			f, derr = os.Create(target)
-			if derr == nil {
-				derr = p.svc.Restic.Dump(ctx, resolved, snapshotID, item.snapshotPath, f)
-				if cerr := f.Close(); derr == nil {
-					derr = cerr
-				}
-				if derr != nil {
-					_ = os.Remove(target)
-				}
-			}
+			derr = writeDownloadAtomic(osAtomicFiles, target, func(w io.Writer) error {
+				return p.svc.Restic.Dump(ctx, resolved, snapshotID, item.snapshotPath, w)
+			})
 		}
 		p.svc.Host.Update(func() {
 			p.downloading = false
@@ -466,6 +459,62 @@ func (p *ExplorerPage) download(item explorerItem) {
 			p.bump()
 		})
 	}()
+}
+
+type tempFile interface {
+	io.Writer
+	Name() string
+	Sync() error
+	Close() error
+}
+
+type atomicFileOps struct {
+	createTemp func(dir, pattern string) (tempFile, error)
+	rename     func(oldpath, newpath string) error
+}
+
+var osAtomicFiles = atomicFileOps{
+	createTemp: func(dir, pattern string) (tempFile, error) {
+		return os.CreateTemp(dir, pattern)
+	},
+	rename: os.Rename,
+}
+
+// writeDownloadAtomic writes a downloaded file through a temporary file in
+// the target directory and renames it into place only after the write, sync
+// and close all succeed. A failed download never truncates or removes an
+// existing target, and a symlink target is replaced rather than followed.
+func writeDownloadAtomic(ops atomicFileOps, target string, write func(io.Writer) error) error {
+	dir := filepath.Dir(target)
+	pattern := "." + filepath.Base(target) + ".*.tmp"
+	tmp, err := ops.createTemp(dir, pattern)
+	if err != nil {
+		return fmt.Errorf("create temporary download file: %w", err)
+	}
+	tmpName := tmp.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if err := write(tmp); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync download: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close download: %w", err)
+	}
+	if err := ops.rename(tmpName, target); err != nil {
+		return fmt.Errorf("save download: %w", err)
+	}
+	committed = true
+	return nil
 }
 
 // --- view pieces ---------------------------------------------------------
