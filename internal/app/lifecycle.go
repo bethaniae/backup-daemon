@@ -6,6 +6,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/bethaniae/backup-daemon/internal/crashlog"
 	"github.com/bethaniae/backup-daemon/internal/version"
 )
 
@@ -53,6 +54,7 @@ func Run(log *slog.Logger) error {
 		e.PreventDefault()
 		if a.beginShutdown() {
 			go func() {
+				defer crashlog.Recover()
 				a.Stop()
 				mygo.App.Quit()
 			}()

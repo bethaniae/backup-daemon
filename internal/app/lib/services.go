@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/bethaniae/backup-daemon/internal/config"
+	"github.com/bethaniae/backup-daemon/internal/crashlog"
 	"github.com/bethaniae/backup-daemon/internal/restic"
 	"github.com/bethaniae/backup-daemon/internal/scheduler"
 )
@@ -101,7 +102,7 @@ func (s *Services) Go(fn func()) bool {
 	s.workMu.Unlock()
 	go func() {
 		defer s.workWG.Done()
-		fn()
+		crashlog.Guard(fn)
 	}()
 	return true
 }
@@ -117,6 +118,7 @@ func (s *Services) StopWork(timeout time.Duration) {
 
 	done := make(chan struct{})
 	go func() {
+		defer crashlog.Recover()
 		s.workWG.Wait()
 		close(done)
 	}()

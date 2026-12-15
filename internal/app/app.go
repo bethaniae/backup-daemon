@@ -14,6 +14,7 @@ import (
 	"github.com/bethaniae/backup-daemon/internal/app/lib"
 	"github.com/bethaniae/backup-daemon/internal/app/pages"
 	"github.com/bethaniae/backup-daemon/internal/config"
+	"github.com/bethaniae/backup-daemon/internal/crashlog"
 	"github.com/bethaniae/backup-daemon/internal/notify"
 	"github.com/bethaniae/backup-daemon/internal/restic"
 	"github.com/bethaniae/backup-daemon/internal/scheduler"
@@ -72,6 +73,7 @@ func New(log *slog.Logger) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
+	crashlog.ConfigurePath(store.Paths().CrashLog)
 	cfg := store.Snapshot()
 	svc := restic.New(cfg.Settings.ResticPath, store.Paths().ResticCache)
 

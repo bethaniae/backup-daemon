@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/bethaniae/backup-daemon/internal/config"
+	"github.com/bethaniae/backup-daemon/internal/crashlog"
 	"github.com/bethaniae/backup-daemon/internal/restic"
 )
 
@@ -149,6 +150,7 @@ func (s *Scheduler) Start(parent context.Context) bool {
 	}
 	go func() {
 		defer s.wg.Done()
+		defer crashlog.Recover()
 		s.tick(s.now())
 		ticker := time.NewTicker(s.interval)
 		defer ticker.Stop()
@@ -194,6 +196,7 @@ func (s *Scheduler) Stop() {
 		cancel()
 	}
 	go func() {
+		defer crashlog.Recover()
 		s.wg.Wait()
 		s.mu.Lock()
 		s.state = stateStopped
@@ -320,6 +323,7 @@ func (s *Scheduler) launch(job config.Job, manual bool, slotDate string) bool {
 
 	go func() {
 		defer s.wg.Done()
+		defer crashlog.Recover()
 		// Events.Started runs in the job goroutine, not on the ticker: a
 		// slow or main-thread-bound callback must not stall scheduling.
 		if ctx.Err() == nil && s.events.Started != nil {

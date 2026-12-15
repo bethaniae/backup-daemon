@@ -8,13 +8,12 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"runtime/debug"
-	"time"
 
 	"github.com/egoist/mygo"
 
 	"github.com/bethaniae/backup-daemon/internal/app"
 	"github.com/bethaniae/backup-daemon/internal/config"
+	"github.com/bethaniae/backup-daemon/internal/crashlog"
 	"github.com/bethaniae/backup-daemon/internal/version"
 )
 
@@ -57,11 +56,11 @@ func main() {
 
 	log, closeLog := setupLogging(dir)
 	defer closeLog()
+	crashlog.Configure(dir)
 
 	defer func() {
 		if r := recover(); r != nil {
-			writeCrash(dir, r)
-			log.Error("fatal panic", "panic", r)
+			crashlog.Handle(r)
 			os.Exit(1)
 		}
 	}()
@@ -84,14 +83,4 @@ func setupLogging(dir string) (*slog.Logger, func()) {
 	log := slog.New(slog.NewTextHandler(writer, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(log)
 	return log, func() { _ = f.Close() }
-}
-
-func writeCrash(dir string, recovered any) {
-	path := filepath.Join(dir, "crash.log")
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	fmt.Fprintf(f, "[%s] panic: %v\n%s\n", time.Now().Format(time.RFC3339), recovered, debug.Stack())
 }

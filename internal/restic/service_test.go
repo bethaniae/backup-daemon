@@ -53,10 +53,10 @@ func TestServiceNormalizesBinary(t *testing.T) {
 
 func TestNormalizeLocationVariants(t *testing.T) {
 	tests := map[string]string{
-		" https://example.com/repo/ ":            "rest:https://example.com/repo/",
-		"rest:rest:https://example.com/repo/":    "rest:https://example.com/repo/",
-		"rest: rest:https://example.com/repo/":   "rest:https://example.com/repo/",
-		"  /srv/repo  ":                          "/srv/repo",
+		" https://example.com/repo/ ":          "rest:https://example.com/repo/",
+		"rest:rest:https://example.com/repo/":  "rest:https://example.com/repo/",
+		"rest: rest:https://example.com/repo/": "rest:https://example.com/repo/",
+		"  /srv/repo  ":                        "/srv/repo",
 	}
 	for in, want := range tests {
 		if got := NormalizeLocation(in); got != want {

@@ -5,6 +5,8 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+
+	"github.com/bethaniae/backup-daemon/internal/crashlog"
 )
 
 // UiHost is the shell surface the pages need: the window, a way to marshal
@@ -111,23 +113,23 @@ func (h *UiHost) ChooseFile(title, initial string) (string, error) {
 // PickFolder opens the folder picker off the main thread and applies the
 // choice on it.
 func (h *UiHost) PickFolder(title, initial string, apply func(string)) {
-	go func() {
+	crashlog.Go(func() {
 		path, err := h.ChooseFolder(title, initial)
 		if err != nil || path == "" {
 			return
 		}
 		h.Update(func() { apply(path) })
-	}()
+	})
 }
 
 // PickFile opens the file picker off the main thread and applies the choice
 // on it.
 func (h *UiHost) PickFile(title, initial string, apply func(string)) {
-	go func() {
+	crashlog.Go(func() {
 		path, err := h.ChooseFile(title, initial)
 		if err != nil || path == "" {
 			return
 		}
 		h.Update(func() { apply(path) })
-	}()
+	})
 }

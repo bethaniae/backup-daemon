@@ -594,7 +594,7 @@ func (p *SourcesPage) testRepo() {
 	e.Busy.Set(true)
 	e.Status.Set("Testing connection…")
 	p.bump()
-	go func() {
+	p.svc.Go(func() {
 		defer cancel()
 		var check restic.RepoCheck
 		var err error
@@ -624,7 +624,7 @@ func (p *SourcesPage) testRepo() {
 				p.bump()
 			})
 		})
-	}()
+	})
 }
 
 func (p *SourcesPage) initRepo() {
@@ -637,7 +637,7 @@ func (p *SourcesPage) initRepo() {
 	e.Busy.Set(true)
 	e.Status.Set("Initializing remote source… (your local copy is not touched)")
 	p.bump()
-	go func() {
+	p.svc.Go(func() {
 		defer cancel()
 		var result restic.InitResult
 		var err error
@@ -662,7 +662,7 @@ func (p *SourcesPage) initRepo() {
 				}
 			})
 		})
-	}()
+	})
 }
 
 // --- forms ---------------------------------------------------------------
