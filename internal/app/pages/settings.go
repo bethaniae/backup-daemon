@@ -2,6 +2,7 @@ package pages
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -11,6 +12,7 @@ import (
 	"github.com/bethaniae/backup-daemon/internal/app/lib"
 	"github.com/bethaniae/backup-daemon/internal/app/styles"
 	"github.com/bethaniae/backup-daemon/internal/config"
+	"github.com/bethaniae/backup-daemon/internal/pathutil"
 	"github.com/bethaniae/backup-daemon/internal/restic"
 )
 
@@ -170,16 +172,25 @@ func (p *SettingsPage) Ensure(cfg config.Config) {
 		return
 	}
 	settings := cfg.Settings
-	path := settings.ResticPath
-	if path == "" {
+	path, err := pathutil.Binary(settings.ResticPath)
+	if err != nil || path == "" {
 		path = "restic"
 	}
+	caPath, err := pathutil.Absolute(settings.CACertPath)
+	if err != nil {
+		caPath = settings.CACertPath
+	}
+	restURL := restic.RESTLocationFromURL(settings.RESTURL)
 	e.ResticPath.Set(path)
-	e.RESTURL.Set(settings.RESTURL)
-	e.RestUsername.Set(settings.RestUsername)
-	e.CACertPath.Set(settings.CACertPath)
+	e.RESTURL.Set(restURL)
+	e.RestUsername.Set(strings.TrimSpace(settings.RestUsername))
+	e.CACertPath.Set(caPath)
 	if settings.DownloadFolder != nil {
-		e.DownloadFolder.Set(*settings.DownloadFolder)
+		if folder, err := pathutil.Absolute(*settings.DownloadFolder); err == nil {
+			e.DownloadFolder.Set(folder)
+		} else {
+			e.DownloadFolder.Set(*settings.DownloadFolder)
+		}
 	} else {
 		e.DownloadFolder.Set("")
 	}
@@ -196,9 +207,16 @@ func (p *SettingsPage) Ensure(cfg config.Config) {
 // probe may update the editor; reportStatus also sets the test status line.
 func (p *SettingsPage) loadResticVersion(reportStatus bool) {
 	e := &p.editor
-	path := e.ResticPath.Get()
+	path, pathErr := pathutil.Binary(e.ResticPath.Get())
 	p.probeGen++
 	gen := p.probeGen
+	if pathErr != nil {
+		e.ResticVersion.Set("Not found: " + pathErr.Error())
+		if reportStatus {
+			e.Status.Set("restic test failed: " + pathErr.Error())
+		}
+		return
+	}
 	p.svc.Go(func() {
 		ctx, cancel := context.WithTimeout(p.svc.Context(), 20*time.Second)
 		defer cancel()
@@ -230,24 +248,41 @@ func (p *SettingsPage) testResticPath() {
 
 func (p *SettingsPage) saveSettings() {
 	e := &p.editor
-	path := e.ResticPath.Get()
-	if path == "" {
-		path = "restic"
+	path, err := pathutil.Binary(e.ResticPath.Get())
+	if err != nil {
+		e.Status.Set("Save failed: " + err.Error())
+		return
+	}
+	caPath, err := pathutil.RequireFile(e.CACertPath.Get(), "CA certificate")
+	if err != nil {
+		e.Status.Set("Save failed: " + err.Error())
+		return
+	}
+	restURL := restic.RESTLocationFromURL(e.RESTURL.Get())
+	restUser := strings.TrimSpace(e.RestUsername.Get())
+	folder, err := pathutil.Absolute(e.DownloadFolder.Get())
+	if err != nil {
+		e.Status.Set("Save failed: " + err.Error())
+		return
 	}
 	e.ResticPath.Set(path)
+	e.RESTURL.Set(restURL)
+	e.RestUsername.Set(restUser)
+	e.CACertPath.Set(caPath)
+	e.DownloadFolder.Set(folder)
 	p.svc.Restic.SetBinary(path)
 
-	err := p.svc.Store.Update(func(c *config.Config) error {
+	err = p.svc.Store.Update(func(c *config.Config) error {
 		settings := &c.Settings
 		settings.ResticPath = path
 		settings.StartHidden = e.StartHidden.Get()
 		settings.NotificationsEnabled = e.Notifications.Get()
 		settings.StartWithOS = e.StartWithOS.Get()
 		settings.ActivateDucky = e.Ducky.Get()
-		settings.RESTURL = e.RESTURL.Get()
-		settings.RestUsername = e.RestUsername.Get()
-		settings.CACertPath = e.CACertPath.Get()
-		if folder := e.DownloadFolder.Get(); folder == "" {
+		settings.RESTURL = restURL
+		settings.RestUsername = restUser
+		settings.CACertPath = caPath
+		if folder == "" {
 			settings.DownloadFolder = nil
 		} else {
 			settings.DownloadFolder = &folder

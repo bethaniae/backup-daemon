@@ -36,6 +36,35 @@ func TestParseRESTCredentials(t *testing.T) {
 	}
 }
 
+func TestServiceNormalizesBinary(t *testing.T) {
+	svc := New("  /opt/restic  ", "")
+	if got := svc.binary(); got != "/opt/restic" {
+		t.Errorf("New binary = %q", got)
+	}
+	svc.SetBinary("  restic-test  ")
+	if got := svc.binary(); got != "restic-test" {
+		t.Errorf("SetBinary = %q", got)
+	}
+	svc.SetBinary("   ")
+	if got := svc.binary(); got != "restic" {
+		t.Errorf("SetBinary empty = %q", got)
+	}
+}
+
+func TestNormalizeLocationVariants(t *testing.T) {
+	tests := map[string]string{
+		" https://example.com/repo/ ":            "rest:https://example.com/repo/",
+		"rest:rest:https://example.com/repo/":    "rest:https://example.com/repo/",
+		"rest: rest:https://example.com/repo/":   "rest:https://example.com/repo/",
+		"  /srv/repo  ":                          "/srv/repo",
+	}
+	for in, want := range tests {
+		if got := NormalizeLocation(in); got != want {
+			t.Errorf("NormalizeLocation(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestBuildCmdArgsREST(t *testing.T) {
 	repo := Repository{
 		Location: "rest:https://urluser:urlpass@example.com/repo/",

@@ -5,7 +5,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
+
+	"github.com/bethaniae/backup-daemon/internal/pathutil"
+	"github.com/bethaniae/backup-daemon/internal/restic"
 )
 
 // Repository is one restic repository plus the local folder backed up to it.
@@ -220,6 +224,24 @@ func (c *Config) Normalize() (changed bool) {
 		c.Settings.ResticPath = "restic"
 		changed = true
 	}
+	if normalized := normalizeSettingBinary(c.Settings.ResticPath); normalized != c.Settings.ResticPath {
+		c.Settings.ResticPath = normalized
+		changed = true
+	}
+	if normalized := restic.RESTLocationFromURL(c.Settings.RESTURL); normalized != c.Settings.RESTURL {
+		c.Settings.RESTURL = normalized
+		changed = true
+	}
+	if normalized := normalizeStoredPath(c.Settings.CACertPath); normalized != c.Settings.CACertPath {
+		c.Settings.CACertPath = normalized
+		changed = true
+	}
+	if c.Settings.DownloadFolder != nil {
+		if normalized := normalizeStoredPath(*c.Settings.DownloadFolder); normalized != *c.Settings.DownloadFolder {
+			*c.Settings.DownloadFolder = normalized
+			changed = true
+		}
+	}
 	for i := range c.Repositories {
 		r := &c.Repositories[i]
 		if r.ID == "" {
@@ -228,6 +250,18 @@ func (c *Config) Normalize() (changed bool) {
 		}
 		if r.Name == "" {
 			r.Name = "My Source"
+			changed = true
+		}
+		if normalized := restic.NormalizeLocation(r.Location); normalized != r.Location {
+			r.Location = normalized
+			changed = true
+		}
+		if normalized := normalizeStoredPath(r.LocalPath); normalized != r.LocalPath {
+			r.LocalPath = normalized
+			changed = true
+		}
+		if normalized := normalizeStoredPath(r.CACertPath); normalized != r.CACertPath {
+			r.CACertPath = normalized
 			changed = true
 		}
 	}
@@ -251,6 +285,26 @@ func (c *Config) Normalize() (changed bool) {
 		}
 	}
 	return changed
+}
+
+// normalizeStoredPath trims a configured path and expands ~ without requiring
+// it to exist or forcing a relative path against whatever working directory
+// this launch happens to have. Runtime code resolves it to an absolute path
+// before running restic.
+func normalizeStoredPath(p string) string {
+	normalized, err := pathutil.ExpandHome(p)
+	if err != nil {
+		return strings.TrimSpace(p)
+	}
+	return normalized
+}
+
+func normalizeSettingBinary(p string) string {
+	normalized, err := pathutil.Binary(p)
+	if err != nil {
+		return strings.TrimSpace(p)
+	}
+	return normalized
 }
 
 // NewID returns a 32-character hex ID, like Guid.NewGuid().ToString("N").

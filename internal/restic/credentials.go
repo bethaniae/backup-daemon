@@ -12,6 +12,37 @@ type Credentials struct {
 	Password string
 }
 
+// NormalizeLocation trims whitespace and makes a rest location canonical:
+// bare http(s) URLs get the rest: prefix, and accidental repeated rest:
+// prefixes are collapsed.
+func NormalizeLocation(loc string) string {
+	loc = strings.TrimSpace(loc)
+	for hasPrefixFold(strings.TrimSpace(loc), "rest:") {
+		rest := strings.TrimSpace(loc[len("rest:"):])
+		if hasPrefixFold(rest, "rest:") {
+			loc = rest
+			continue
+		}
+		break
+	}
+	lower := strings.ToLower(loc)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		return "rest:" + loc
+	}
+	return loc
+}
+
+// RESTLocationFromURL turns a Settings REST base URL into a repository
+// location idempotently, accepting bare http(s) URLs, rest: URLs, surrounding
+// whitespace and repeated trailing slashes.
+func RESTLocationFromURL(raw string) string {
+	loc := NormalizeLocation(raw)
+	if loc == "" {
+		return ""
+	}
+	return strings.TrimRight(loc, "/") + "/"
+}
+
 // ParseRESTCredentials removes HTTP basic-auth credentials embedded in a
 // rest: location and returns them separately. A location without
 // credentials is returned unchanged.

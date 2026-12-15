@@ -2,6 +2,7 @@ package pages
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -150,6 +151,41 @@ func TestSaveRepoStoreFailureNewSourceLeavesNoSecrets(t *testing.T) {
 	}
 	if len(sec.m) != 0 {
 		t.Errorf("secrets left after failed save: %v", sec.m)
+	}
+}
+
+func TestSaveRepoNormalizesPathsAndValidatesCA(t *testing.T) {
+	svc, _, _, _, _ := actionServices(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(ca, []byte("pem"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := NewSourcesPage(svc)
+	newTestRepoEditor(p, "New", "https://example.com/repo/", "secret")
+	p.repoEditor.LocalPath.Set(" ~/docs ")
+	p.repoEditor.CACertPath.Set(" " + ca + " ")
+	p.SaveRepo()
+	if got := p.repoEditor.Status.Get(); got != "Saved." {
+		t.Fatalf("status = %q", got)
+	}
+	repo := svc.Config().Repositories[0]
+	if want := filepath.Join(home, "docs"); repo.LocalPath != want {
+		t.Errorf("LocalPath = %q, want %q", repo.LocalPath, want)
+	}
+	if repo.Location != "rest:https://example.com/repo/" {
+		t.Errorf("Location = %q", repo.Location)
+	}
+	if repo.CACertPath != ca {
+		t.Errorf("CACertPath = %q", repo.CACertPath)
+	}
+
+	p.repoEditor.CACertPath.Set(filepath.Join(t.TempDir(), "missing.pem"))
+	p.SaveRepo()
+	if got := p.repoEditor.Status.Get(); !strings.Contains(got, "does not exist") {
+		t.Errorf("status = %q, want missing CA error", got)
 	}
 }
 

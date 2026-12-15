@@ -22,26 +22,13 @@ func IsValidRepositoryLocation(loc string) bool {
 }
 
 func NormalizeLocation(loc string) string {
-	loc = strings.TrimSpace(loc)
-	// Collapse accidental repeated rest: prefixes ("rest:rest:https://...").
-	for strings.HasPrefix(strings.ToLower(loc), "rest:rest:") {
-		loc = strings.TrimSpace(loc[len("rest:"):])
-	}
-	lower := strings.ToLower(loc)
-	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
-		return "rest:" + loc
-	}
-	return loc
+	return restic.NormalizeLocation(loc)
 }
 
 // RESTLocationFromURL turns a Settings REST base URL into a repository
 // location idempotently, accepting bare http(s) URLs as well as rest: URLs.
 func RESTLocationFromURL(raw string) string {
-	loc := NormalizeLocation(raw)
-	if loc == "" {
-		return ""
-	}
-	return strings.TrimRight(loc, "/") + "/"
+	return restic.RESTLocationFromURL(raw)
 }
 
 // RedactLocation strips embedded credentials from a location for display.

@@ -14,6 +14,7 @@ import (
 	"github.com/bethaniae/backup-daemon/internal/app/lib"
 	"github.com/bethaniae/backup-daemon/internal/app/styles"
 	"github.com/bethaniae/backup-daemon/internal/config"
+	"github.com/bethaniae/backup-daemon/internal/pathutil"
 	"github.com/bethaniae/backup-daemon/internal/restic"
 )
 
@@ -314,13 +315,22 @@ func (p *SourcesPage) SaveRepo() {
 	}
 	name := strings.TrimSpace(e.Name.Get())
 	location := strings.TrimSpace(e.Location.Get())
-	local := strings.TrimSpace(e.LocalPath.Get())
 	if name == "" || location == "" {
 		e.Status.Set("Name and source location are required.")
 		return
 	}
-	if local == "" {
+	if strings.TrimSpace(e.LocalPath.Get()) == "" {
 		e.Status.Set("Set the local copy folder (the folder to keep synced).")
+		return
+	}
+	local, err := pathutil.Absolute(e.LocalPath.Get())
+	if err != nil {
+		e.Status.Set("Local folder: " + err.Error())
+		return
+	}
+	ca, err := pathutil.RequireFile(e.CACertPath.Get(), "CA certificate")
+	if err != nil {
+		e.Status.Set(err.Error())
 		return
 	}
 	loc := lib.NormalizeLocation(location)
@@ -372,10 +382,9 @@ func (p *SourcesPage) SaveRepo() {
 			warnings = append(warnings, fmt.Sprintf("REST password kept in config.json (%v)", restUpdate.StoreErr))
 		}
 	}
-	ca := strings.TrimSpace(e.CACertPath.Get())
 	notes := e.Notes.Get()
 
-	err := p.svc.Store.Update(func(c *config.Config) error {
+	err = p.svc.Store.Update(func(c *config.Config) error {
 		repo := c.FindRepository(id)
 		if repo == nil {
 			c.Repositories = append(c.Repositories, config.Repository{ID: id})
@@ -402,6 +411,10 @@ func (p *SourcesPage) SaveRepo() {
 		e.Status.Set("Save failed: " + err.Error())
 		return
 	}
+	e.LocalPath.Set(local)
+	e.CACertPath.Set(ca)
+	e.Location.Set(loc)
+	e.RestUsername.Set(restUser)
 	e.ID = id
 	e.Password.Set("")
 	e.RestPassword.Set("")
@@ -551,15 +564,23 @@ func (p *SourcesPage) DeleteRepo() {
 
 func (p *SourcesPage) editorRepository() config.Repository {
 	e := &p.repoEditor
+	local, err := pathutil.Absolute(e.LocalPath.Get())
+	if err != nil {
+		local = strings.TrimSpace(e.LocalPath.Get())
+	}
+	ca, err := pathutil.Absolute(e.CACertPath.Get())
+	if err != nil {
+		ca = strings.TrimSpace(e.CACertPath.Get())
+	}
 	return config.Repository{
 		ID:           e.ID,
 		Name:         e.Name.Get(),
-		LocalPath:    e.LocalPath.Get(),
+		LocalPath:    local,
 		Location:     lib.NormalizeLocation(e.Location.Get()),
 		Password:     e.Password.Get(),
 		RestUsername: e.RestUsername.Get(),
 		RestPassword: e.RestPassword.Get(),
-		CACertPath:   e.CACertPath.Get(),
+		CACertPath:   ca,
 	}
 }
 

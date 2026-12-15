@@ -126,6 +126,56 @@ echo "restic $base"
 	svc.StopWork(2 * time.Second)
 }
 
+func TestSaveSettingsNormalizesAndTrimsPathsAndURL(t *testing.T) {
+	p, svc := settingsActionServices(t)
+	p.setOpenAtLogin = func(bool) error { return nil }
+	dir := t.TempDir()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	ca := filepath.Join(dir, "ca.pem")
+	if err := os.WriteFile(ca, []byte("pem"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resticScript := writeVersionScript(t, dir, "restic", "restic 1.0.0")
+	p.editor.ResticPath.Set(" " + resticScript + " ")
+	p.editor.RESTURL.Set("  rest:rest:https://restic.example.com/  ")
+	p.editor.RestUsername.Set(" alice ")
+	p.editor.CACertPath.Set(" " + ca + " ")
+	p.editor.DownloadFolder.Set(" ~/pulls ")
+	p.saveSettings()
+	if got := p.editor.Status.Get(); got != "Settings saved." {
+		t.Fatalf("status = %q", got)
+	}
+	settings := svc.Config().Settings
+	if settings.ResticPath != resticScript {
+		t.Errorf("ResticPath = %q", settings.ResticPath)
+	}
+	if settings.RESTURL != "rest:https://restic.example.com/" {
+		t.Errorf("RESTURL = %q", settings.RESTURL)
+	}
+	if settings.RestUsername != "alice" {
+		t.Errorf("RestUsername = %q", settings.RestUsername)
+	}
+	if settings.CACertPath != ca {
+		t.Errorf("CACertPath = %q", settings.CACertPath)
+	}
+	if settings.DownloadFolder == nil || *settings.DownloadFolder != filepath.Join(home, "pulls") {
+		t.Errorf("DownloadFolder = %v", settings.DownloadFolder)
+	}
+	svc.StopWork(2 * time.Second)
+}
+
+func TestSaveSettingsRejectsMissingCACert(t *testing.T) {
+	p, svc := settingsActionServices(t)
+	p.editor.CACertPath.Set(filepath.Join(t.TempDir(), "missing.pem"))
+	p.saveSettings()
+	if got := p.editor.Status.Get(); !strings.Contains(got, "does not exist") {
+		t.Errorf("status = %q, want missing CA error", got)
+	}
+	svc.StopWork(2 * time.Second)
+}
+
 func TestSaveSettingsReprobesRestic(t *testing.T) {
 	p, svc := settingsActionServices(t)
 	p.setOpenAtLogin = func(bool) error { return nil }

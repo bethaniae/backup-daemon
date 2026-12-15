@@ -2,8 +2,10 @@ package lib
 
 import (
 	"errors"
+	"fmt"
 
 	"github.com/bethaniae/backup-daemon/internal/config"
+	"github.com/bethaniae/backup-daemon/internal/pathutil"
 	"github.com/bethaniae/backup-daemon/internal/restic"
 )
 
@@ -34,13 +36,21 @@ func (r repositoryResolver) Resolve(repo config.Repository) (restic.Repository, 
 	if err != nil {
 		return restic.Repository{}, err
 	}
+	localPath, err := pathutil.Absolute(repo.LocalPath)
+	if err != nil {
+		return restic.Repository{}, fmt.Errorf("local copy folder: %w", err)
+	}
+	caPath, err := pathutil.Absolute(firstNonEmpty(repo.CACertPath, cfg.Settings.CACertPath))
+	if err != nil {
+		return restic.Repository{}, fmt.Errorf("CA certificate: %w", err)
+	}
 	return restic.Repository{
 		Location:     repo.Location,
 		Password:     password,
 		RESTUsername: firstNonEmpty(repo.RestUsername, cfg.Settings.RestUsername),
 		RESTPassword: restPassword,
-		CACertPath:   firstNonEmpty(repo.CACertPath, cfg.Settings.CACertPath),
-		LocalPath:    repo.LocalPath,
+		CACertPath:   caPath,
+		LocalPath:    localPath,
 	}, nil
 }
 
@@ -67,13 +77,21 @@ func (r repositoryResolver) ResolveDraft(repo config.Repository) (restic.Reposit
 			return restic.Repository{}, err
 		}
 	}
+	localPath, err := pathutil.Absolute(repo.LocalPath)
+	if err != nil {
+		return restic.Repository{}, fmt.Errorf("local copy folder: %w", err)
+	}
+	caPath, err := pathutil.Absolute(firstNonEmpty(repo.CACertPath, cfg.Settings.CACertPath))
+	if err != nil {
+		return restic.Repository{}, fmt.Errorf("CA certificate: %w", err)
+	}
 	return restic.Repository{
 		Location:     repo.Location,
 		Password:     password,
 		RESTUsername: firstNonEmpty(repo.RestUsername, cfg.Settings.RestUsername),
 		RESTPassword: restPassword,
-		CACertPath:   firstNonEmpty(repo.CACertPath, cfg.Settings.CACertPath),
-		LocalPath:    repo.LocalPath,
+		CACertPath:   caPath,
+		LocalPath:    localPath,
 	}, nil
 }
 

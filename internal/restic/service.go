@@ -12,6 +12,8 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+
+	"github.com/bethaniae/backup-daemon/internal/pathutil"
 )
 
 // Service runs the restic CLI. Its settings may change while the scheduler
@@ -35,20 +37,23 @@ type BackupJob struct {
 
 // New returns a service for a restic binary and cache directory.
 func New(binary, cacheDir string) *Service {
-	if strings.TrimSpace(binary) == "" {
-		binary = "restic"
-	}
-	return &Service{binaryName: binary, cacheDir: cacheDir}
+	return &Service{binaryName: normalizeBinary(binary), cacheDir: cacheDir}
 }
 
 // SetBinary changes the restic executable used for later commands.
 func (s *Service) SetBinary(binary string) {
-	if strings.TrimSpace(binary) == "" {
-		binary = "restic"
-	}
+	binary = normalizeBinary(binary)
 	s.mu.Lock()
 	s.binaryName = binary
 	s.mu.Unlock()
+}
+
+func normalizeBinary(binary string) string {
+	binary = strings.TrimSpace(binary)
+	if binary == "" {
+		return "restic"
+	}
+	return binary
 }
 
 // SetCacheDir changes the RESTIC_CACHE_DIR used for later commands.
@@ -116,9 +121,37 @@ func (c RepoCheck) Err() error {
 	return errors.New(c.Message)
 }
 
+// prepareRepo normalizes configured paths and validates optional files before
+// a restic command runs. Relative paths and ~ are resolved once here so
+// terminal and autostart launches behave the same.
+func (s *Service) prepareRepo(repo Repository) (Repository, error) {
+	if strings.TrimSpace(repo.CACertPath) != "" {
+		ca, err := pathutil.RequireFile(repo.CACertPath, "CA certificate")
+		if err != nil {
+			return repo, err
+		}
+		repo.CACertPath = ca
+	} else {
+		repo.CACertPath = ""
+	}
+	if strings.TrimSpace(repo.LocalPath) != "" {
+		local, err := pathutil.Absolute(repo.LocalPath)
+		if err != nil {
+			return repo, fmt.Errorf("local copy folder: %w", err)
+		}
+		repo.LocalPath = local
+	}
+	return repo, nil
+}
+
 // CheckRepository probes a repository and classifies failures instead of
 // collapsing them into a bool.
 func (s *Service) CheckRepository(ctx context.Context, repo Repository) RepoCheck {
+	prepared, err := s.prepareRepo(repo)
+	if err != nil {
+		return RepoCheck{State: RepoStateError, Message: err.Error()}
+	}
+	repo = prepared
 	cmd, _ := s.command(ctx, repo, "snapshots", "--json", "--last", "1")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -223,9 +256,16 @@ func (s *Service) Backup(ctx context.Context, repo Repository, job BackupJob, pr
 	if strings.TrimSpace(job.LocalPath) == "" {
 		return BackupResult{}, errors.New("the local copy folder is missing or not set on the source")
 	}
-	if st, err := os.Stat(job.LocalPath); err != nil || !st.IsDir() {
-		return BackupResult{}, fmt.Errorf("local copy folder %q is missing or is not a folder", job.LocalPath)
+	local, err := pathutil.RequireDir(job.LocalPath, "local copy folder")
+	if err != nil {
+		return BackupResult{}, err
 	}
+	job.LocalPath = local
+	prepared, err := s.prepareRepo(repo)
+	if err != nil {
+		return BackupResult{}, err
+	}
+	repo = prepared
 
 	args := []string{"backup", "--json", job.LocalPath}
 	for _, e := range job.Excludes {
@@ -334,6 +374,11 @@ func (s *Service) Restore(ctx context.Context, repo Repository, snapshotID, targ
 
 // Check verifies repository integrity, reporting restic's progress lines.
 func (s *Service) Check(ctx context.Context, repo Repository, progress func(string)) error {
+	prepared, err := s.prepareRepo(repo)
+	if err != nil {
+		return err
+	}
+	repo = prepared
 	cmd, all := s.command(ctx, repo, "check")
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
@@ -384,6 +429,11 @@ func (s *Service) Check(ctx context.Context, repo Repository, progress func(stri
 
 // Nodes lists the entries of a snapshot with their types and sizes.
 func (s *Service) Nodes(ctx context.Context, repo Repository, snapshotID string) ([]Node, error) {
+	prepared, err := s.prepareRepo(repo)
+	if err != nil {
+		return nil, err
+	}
+	repo = prepared
 	cmd, _ := s.command(ctx, repo, "ls", "--json", snapshotID)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -471,6 +521,11 @@ func (s *Service) Dump(ctx context.Context, repo Repository, snapshotID, path st
 	if strings.TrimSpace(path) == "" {
 		return errors.New("path is required")
 	}
+	prepared, err := s.prepareRepo(repo)
+	if err != nil {
+		return err
+	}
+	repo = prepared
 	cmd, all := s.command(ctx, repo, "dump", snapshotID, path)
 	var stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = w, &stderr
@@ -584,6 +639,11 @@ func (s *Service) command(ctx context.Context, repo Repository, args ...string) 
 
 // output runs restic and returns stdout.
 func (s *Service) output(ctx context.Context, repo Repository, args ...string) ([]byte, error) {
+	prepared, err := s.prepareRepo(repo)
+	if err != nil {
+		return nil, err
+	}
+	repo = prepared
 	cmd, all := s.command(ctx, repo, args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
