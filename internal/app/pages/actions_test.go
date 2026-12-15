@@ -193,6 +193,123 @@ func TestSaveRepoFallsBackWhenKeyringUnavailable(t *testing.T) {
 	}
 }
 
+func TestSaveRepoStripsEmbeddedRESTCredentials(t *testing.T) {
+	svc, sec, _, _, _ := actionServices(t)
+	p := NewSourcesPage(svc)
+	p.repoEditor.Loaded = true
+	p.repoEditor.Name.Set("Embedded")
+	p.repoEditor.LocalPath.Set("/data")
+	p.repoEditor.Location.Set("rest:https://alice:restsecret@example.com/repo/")
+	p.repoEditor.Password.Set("repopass")
+	p.SaveRepo()
+
+	cfg := svc.Config()
+	if len(cfg.Repositories) != 1 {
+		t.Fatalf("repositories = %d", len(cfg.Repositories))
+	}
+	repo := cfg.Repositories[0]
+	if repo.Location != "rest:https://example.com/repo/" {
+		t.Errorf("location = %q, want credentials removed", repo.Location)
+	}
+	if repo.RestUsername != "alice" {
+		t.Errorf("REST username = %q, want alice", repo.RestUsername)
+	}
+	if repo.RestPassword != "" || repo.Password != "" {
+		t.Errorf("plaintext secrets in config: %+v", repo)
+	}
+	if got := sec.m[config.RepoRESTPasswordKey(repo.ID)]; got != "restsecret" {
+		t.Errorf("stored REST password = %q", got)
+	}
+	raw, err := os.ReadFile(svc.Paths.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "restsecret") || strings.Contains(string(raw), "alice:") {
+		t.Errorf("config.json still contains embedded credentials:\n%s", raw)
+	}
+}
+
+func TestSaveRepoEditingLocationReplacesStoredRESTCredentials(t *testing.T) {
+	svc, sec, _, _, _ := actionServices(t)
+	_ = sec.Set(config.RepoRESTPasswordKey("r1"), "oldsecret")
+	_ = svc.Store.Update(func(c *config.Config) error {
+		c.Repositories = append(c.Repositories, config.Repository{
+			ID: "r1", Name: "Existing", LocalPath: "/data",
+			Location: "rest:https://alice@example.com/repo/", RestUsername: "alice",
+		})
+		return nil
+	})
+	p := NewSourcesPage(svc)
+	p.LoadRepo(svc.Config().Repositories[0])
+	p.repoEditor.Location.Set("rest:https://bob:newsecret@example.com/repo/")
+	p.SaveRepo()
+
+	repo := svc.Config().Repositories[0]
+	if repo.Location != "rest:https://example.com/repo/" {
+		t.Errorf("location = %q", repo.Location)
+	}
+	if repo.RestUsername != "bob" {
+		t.Errorf("REST username = %q, want bob", repo.RestUsername)
+	}
+	if got := sec.m[config.RepoRESTPasswordKey("r1")]; got != "newsecret" {
+		t.Errorf("stored REST password = %q, want newsecret", got)
+	}
+}
+
+func TestSaveRepoEmbeddedCredentialsFallbackWithoutKeyring(t *testing.T) {
+	svc, sec, _, _, _ := actionServices(t)
+	sec.disabled = true
+	p := NewSourcesPage(svc)
+	p.repoEditor.Loaded = true
+	p.repoEditor.Name.Set("Fallback")
+	p.repoEditor.LocalPath.Set("/data")
+	p.repoEditor.Location.Set("rest:https://alice:restsecret@example.com/repo/")
+	p.SaveRepo()
+
+	repo := svc.Config().Repositories[0]
+	if repo.Location != "rest:https://example.com/repo/" {
+		t.Errorf("location = %q, want credentials stripped", repo.Location)
+	}
+	if repo.RestUsername != "alice" || repo.RestPassword != "restsecret" {
+		t.Errorf("fallback REST credentials = %q/%q", repo.RestUsername, repo.RestPassword)
+	}
+	raw, err := os.ReadFile(svc.Paths.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "alice:") {
+		t.Errorf("config.json keeps credentials embedded in the URL:\n%s", raw)
+	}
+}
+
+func TestRepoDisplayRedactsEmbeddedCredentials(t *testing.T) {
+	got := lib.RedactLocation("rest:https://alice:secret@example.com/repo/")
+	if strings.Contains(got, "alice") || strings.Contains(got, "secret") {
+		t.Errorf("RedactLocation leaked credentials: %q", got)
+	}
+	if got != "rest:https://example.com/repo/" {
+		t.Errorf("RedactLocation = %q", got)
+	}
+	malformed := lib.RedactLocation("rest:https://alice:secret@example.com:bad port/repo/")
+	if strings.Contains(malformed, "secret") {
+		t.Errorf("malformed location leaked credentials: %q", malformed)
+	}
+}
+
+func TestRESTLocationFromURLIsIdempotent(t *testing.T) {
+	tests := map[string]string{
+		"https://restic.example.com":          "rest:https://restic.example.com/",
+		"https://restic.example.com/":         "rest:https://restic.example.com/",
+		"rest:https://restic.example.com/":    "rest:https://restic.example.com/",
+		" rest:https://restic.example.com/a ": "rest:https://restic.example.com/a/",
+	}
+	for in, want := range tests {
+		if got := lib.RESTLocationFromURL(in); got != want {
+			t.Errorf("RESTLocationFromURL(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestTestRepo(t *testing.T) {
 	svc, _, _, state, _ := actionServices(t)
 	if err := os.WriteFile(filepath.Join(state, "init"), nil, 0o644); err != nil {

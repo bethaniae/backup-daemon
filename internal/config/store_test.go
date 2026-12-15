@@ -132,11 +132,47 @@ func TestOpenWithoutCredentialStoreKeepsPlaintext(t *testing.T) {
 	if repo.Password != "repopass" {
 		t.Errorf("password = %q, want the plaintext fallback", repo.Password)
 	}
-	if repo.Location != "rest:https://alice:restsecret@restic.example.com/myrepo/" {
-		t.Errorf("location = %q, want credentials kept when they cannot be stored", repo.Location)
+	if repo.Location != "rest:https://restic.example.com/myrepo/" {
+		t.Errorf("location = %q, want embedded credentials stripped", repo.Location)
+	}
+	if repo.RestUsername != "alice" || repo.RestPassword != "restsecret" {
+		t.Errorf("REST credentials = %q/%q, want plaintext fallback after stripping", repo.RestUsername, repo.RestPassword)
 	}
 	if len(store.Warnings()) == 0 {
 		t.Error("expected a credential-store warning")
+	}
+}
+
+func TestApplyRESTCredentialsPrecedenceAndFallback(t *testing.T) {
+	sec := &fakeSecrets{m: map[string]string{RepoRESTPasswordKey("r1"): "old"}}
+	got := ApplyRESTCredentials("r1", " rest:https://urluser:urlpass@example.com/repo/ ", "formuser", "formpass", sec)
+	if got.Location != "rest:https://example.com/repo/" {
+		t.Errorf("location = %q", got.Location)
+	}
+	if got.Username != "urluser" {
+		t.Errorf("username = %q, want embedded url user to win", got.Username)
+	}
+	if !got.Stored || got.Password != "" {
+		t.Errorf("result = %+v, want password stored", got)
+	}
+	if sec.m[RepoRESTPasswordKey("r1")] != "urlpass" {
+		t.Errorf("stored secret = %q, want urlpass", sec.m[RepoRESTPasswordKey("r1")])
+	}
+
+	// With no embedded credentials, an explicit form password replaces a stored one.
+	got = ApplyRESTCredentials("r1", "rest:https://example.com/repo/", "formuser", "formpass", sec)
+	if got.Username != "formuser" || sec.m[RepoRESTPasswordKey("r1")] != "formpass" {
+		t.Errorf("form credentials not applied: %+v, stored=%q", got, sec.m[RepoRESTPasswordKey("r1")])
+	}
+
+	// When the store is unavailable, strip the URL and keep a plaintext fallback.
+	disabled := &fakeSecrets{disabled: true}
+	got = ApplyRESTCredentials("r2", "rest:https://alice:secret@example.com/repo/", "", "", disabled)
+	if got.Location != "rest:https://example.com/repo/" || got.Username != "alice" {
+		t.Errorf("fallback result = %+v", got)
+	}
+	if got.Stored || got.Password != "secret" || !got.PasswordUpdated {
+		t.Errorf("fallback password = %+v", got)
 	}
 }
 

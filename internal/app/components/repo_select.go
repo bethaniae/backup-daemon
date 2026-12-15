@@ -3,6 +3,7 @@ package components
 import (
 	"github.com/egoist/mygo/ui"
 
+	"github.com/bethaniae/backup-daemon/internal/app/lib"
 	"github.com/bethaniae/backup-daemon/internal/app/styles"
 	"github.com/bethaniae/backup-daemon/internal/config"
 )
@@ -29,7 +30,7 @@ func RepoSelect(selected *ui.Signal[string], repos []config.Repository) ui.Eleme
 			sel.Item(r.ID).Label(r.Name).Style(styles.SelectOption).Children(func() {
 				ui.Text(r.Name).Style(styles.SelectOptionTitle)
 				if r.Location != "" {
-					ui.Text(r.Location).Style(styles.SelectOptionMeta)
+					ui.Text(lib.RedactLocation(r.Location)).Style(styles.SelectOptionMeta)
 				}
 			})
 		}

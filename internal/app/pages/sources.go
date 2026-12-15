@@ -141,13 +141,25 @@ func (p *SourcesPage) Ensure(cfg config.Config) {
 
 func (p *SourcesPage) LoadRepo(r config.Repository) {
 	e := &p.repoEditor
+	location := lib.RedactLocation(r.Location)
+	restUser := r.RestUsername
+	restPassword := r.RestPassword
+	if creds, err := restic.ParseRESTCredentials(r.Location); err == nil {
+		location = creds.RepoUrl
+		if creds.Username != "" {
+			restUser = creds.Username
+		}
+		if creds.Password != "" {
+			restPassword = creds.Password
+		}
+	}
 	e.ID = r.ID
 	e.Name.Set(r.Name)
 	e.LocalPath.Set(r.LocalPath)
-	e.Location.Set(r.Location)
+	e.Location.Set(location)
 	e.Password.Set(r.Password)
-	e.RestUsername.Set(r.RestUsername)
-	e.RestPassword.Set(r.RestPassword)
+	e.RestUsername.Set(restUser)
+	e.RestPassword.Set(restPassword)
 	e.CACertPath.Set(r.CACertPath)
 	e.Notes.Set(lib.NotesValue(r))
 	e.Status.Set("")
@@ -177,13 +189,22 @@ func (p *SourcesPage) SelectedID(cfg config.Config) string {
 func (p *SourcesPage) NewRepo() {
 	p.repoSel.Set("")
 	loc := ""
+	restUser := ""
+	restPassword := ""
 	if cfg := p.svc.Config(); cfg.Settings.RESTURL != "" {
-		loc = "rest:" + strings.TrimRight(cfg.Settings.RESTURL, "/") + "/"
+		loc = lib.RESTLocationFromURL(cfg.Settings.RESTURL)
+		if creds, err := restic.ParseRESTCredentials(loc); err == nil {
+			loc = creds.RepoUrl
+			restUser = creds.Username
+			restPassword = creds.Password
+		}
 	}
 	e := newRepoEditor()
 	e.Loaded = true
 	e.Name.Set("New Source")
 	e.Location.Set(loc)
+	e.RestUsername.Set(restUser)
+	e.RestPassword.Set(restPassword)
 	p.repoEditor = e
 	p.bump()
 }
@@ -227,18 +248,21 @@ func (p *SourcesPage) SaveRepo() {
 			e.Status.Set("Saved without the OS credential store; the password is in config.json.")
 		}
 	}
-	typedREST := e.RestPassword.Get()
-	restStored := false
-	if typedREST != "" {
-		if err := p.svc.Secrets.Set(config.RepoRESTPasswordKey(id), typedREST); err == nil {
-			typedREST = ""
-			restStored = true
-		} else {
-			p.svc.Status.SetKeyringWarning("No OS credential store: REST passwords stay in config.json. Protect that file.")
-		}
-	}
 
 	restUser := strings.TrimSpace(e.RestUsername.Get())
+	restUpdate := config.ApplyRESTCredentials(id, loc, restUser, e.RestPassword.Get(), p.svc.Secrets)
+	loc = restUpdate.Location
+	restUser = restUpdate.Username
+	restPassword := ""
+	if restUpdate.PasswordUpdated {
+		if restUpdate.Stored {
+			restPassword = ""
+		} else {
+			restPassword = restUpdate.Password
+			p.svc.Status.SetKeyringWarning("No OS credential store: REST passwords stay in config.json. Protect that file.")
+			e.Status.Set("Saved without the OS credential store; the REST password is in config.json.")
+		}
+	}
 	ca := strings.TrimSpace(e.CACertPath.Get())
 	notes := e.Notes.Get()
 
@@ -258,11 +282,8 @@ func (p *SourcesPage) SaveRepo() {
 			// Empty means the password moved to the credential store.
 			repo.Password = typedPassword
 		}
-		if e.RestPassword.Get() != "" {
-			repo.RestPassword = typedREST
-			if restStored {
-				repo.RestPassword = ""
-			}
+		if restUpdate.PasswordUpdated {
+			repo.RestPassword = restPassword
 		}
 		return nil
 	})
