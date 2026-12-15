@@ -14,11 +14,16 @@ import (
 type fakeSecrets struct {
 	m        map[string]string
 	disabled bool
+	failErr  error // simulates a locked/transient credential store
+	setErr   error // fails only Set
 }
 
 func (f *fakeSecrets) Get(key string) (string, error) {
 	if f.disabled {
 		return "", fmt.Errorf("no store: %w", errors.ErrUnsupported)
+	}
+	if f.failErr != nil {
+		return "", f.failErr
 	}
 	v, ok := f.m[key]
 	if !ok {
@@ -31,6 +36,12 @@ func (f *fakeSecrets) Set(key, value string) error {
 	if f.disabled {
 		return fmt.Errorf("no store: %w", errors.ErrUnsupported)
 	}
+	if f.failErr != nil {
+		return f.failErr
+	}
+	if f.setErr != nil {
+		return f.setErr
+	}
 	if f.m == nil {
 		f.m = map[string]string{}
 	}
@@ -39,6 +50,9 @@ func (f *fakeSecrets) Set(key, value string) error {
 }
 
 func (f *fakeSecrets) Delete(key string) error {
+	if f.failErr != nil {
+		return f.failErr
+	}
 	delete(f.m, key)
 	return nil
 }
@@ -215,17 +229,59 @@ func TestRoundTripAndDefaults(t *testing.T) {
 
 func TestResolvePasswords(t *testing.T) {
 	sec := &fakeSecrets{m: map[string]string{RepoPasswordKey("r"): "stored", RepoRESTPasswordKey("r"): "rest"}}
-	repo := Repository{ID: "r", Name: "R", Password: "fallback", RestPassword: "restfallback"}
+	repo := Repository{ID: "r", Name: "R"}
 	pw, err := ResolveRepositoryPassword(repo, sec)
 	if err != nil || pw != "stored" {
 		t.Fatalf("password = %q, %v", pw, err)
 	}
-	if got := ResolveRESTPassword(repo, sec); got != "rest" {
-		t.Fatalf("REST password = %q", got)
+	if got, err := ResolveRESTPassword(repo, sec); err != nil || got != "rest" {
+		t.Fatalf("REST password = %q, %v", got, err)
+	}
+	// A plaintext fallback is the newer value after a failed store update and
+	// must beat any older credential-store entry.
+	repo.Password = "fallback"
+	repo.RestPassword = "restfallback"
+	if pw, err := ResolveRepositoryPassword(repo, sec); err != nil || pw != "fallback" {
+		t.Fatalf("password = %q, %v, want fallback to win", pw, err)
+	}
+	if got, err := ResolveRESTPassword(repo, sec); err != nil || got != "restfallback" {
+		t.Fatalf("REST password = %q, %v, want fallback to win", got, err)
 	}
 	empty := &fakeSecrets{}
 	if _, err := ResolveRepositoryPassword(Repository{ID: "x", Name: "X"}, empty); err == nil {
 		t.Fatal("expected an error for a missing password")
+	}
+}
+
+func TestResolveRESTPasswordKeyringError(t *testing.T) {
+	locked := errors.New("keyring locked")
+	sec := &fakeSecrets{failErr: locked}
+	repo := Repository{ID: "r", Name: "R"}
+	if _, err := ResolveRESTPassword(repo, sec); !errors.Is(err, locked) {
+		t.Fatalf("ResolveRESTPassword error = %v, want keyring error", err)
+	}
+	repo.RestPassword = "fallback"
+	if got, err := ResolveRESTPassword(repo, sec); err != nil || got != "fallback" {
+		t.Fatalf("ResolveRESTPassword = %q, %v, want plaintext fallback", got, err)
+	}
+}
+
+func TestApplyRESTCredentialsClearsStaleSecretOnSetFailure(t *testing.T) {
+	writeErr := errors.New("keyring write denied")
+	sec := &fakeSecrets{m: map[string]string{RepoRESTPasswordKey("r1"): "old"}, setErr: writeErr}
+	got := ApplyRESTCredentials("r1", "rest:https://example.com/repo/", "alice", "newpass", sec)
+	if got.Stored || got.Password != "newpass" || !errors.Is(got.StoreErr, writeErr) {
+		t.Fatalf("ApplyRESTCredentials = %+v", got)
+	}
+	if _, ok := sec.m[RepoRESTPasswordKey("r1")]; ok {
+		t.Fatal("stale credential-store entry survived a failed update")
+	}
+	// Even if a stale store entry could not be deleted, the plaintext
+	// fallback wins during resolution.
+	sec2 := &fakeSecrets{m: map[string]string{RepoRESTPasswordKey("r1"): "old"}, failErr: errors.New("locked")}
+	repo := Repository{ID: "r1", Name: "R", RestPassword: got.Password}
+	if pw, err := ResolveRESTPassword(repo, sec2); err != nil || pw != "newpass" {
+		t.Fatalf("ResolveRESTPassword = %q, %v, want new fallback", pw, err)
 	}
 }
 

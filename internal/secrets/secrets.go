@@ -16,9 +16,17 @@ import (
 // Service groups this app's secrets in the system credential store.
 const Service = "backup-manager"
 
+// secretBackend is the minimal credential-store surface Store relies on.
+// *mygo.SecretsModule satisfies it; tests use an in-memory/broken backend.
+type secretBackend interface {
+	Get(key string) ([]byte, error)
+	Set(key string, value []byte) error
+	Delete(key string) error
+}
+
 // Store implements config.SecretStore with mygo.Secrets.
 type Store struct {
-	mod mygo.SecretsModule
+	mod secretBackend
 
 	mu        sync.Mutex
 	available int8 // 0 unknown, 1 yes, -1 no
@@ -28,7 +36,11 @@ type Store struct {
 var _ config.SecretStore = (*Store)(nil)
 
 func New() *Store {
-	return &Store{mod: mygo.Secrets.Service(Service)}
+	return newWithBackend(mygo.Secrets.Service(Service))
+}
+
+func newWithBackend(b secretBackend) *Store {
+	return &Store{mod: b}
 }
 
 func (s *Store) Get(key string) (string, error) {
@@ -41,11 +53,11 @@ func (s *Store) Get(key string) (string, error) {
 		s.mark(true, nil)
 		return "", config.ErrSecretNotFound
 	}
-	if errors.Is(err, errors.ErrUnsupported) {
-		s.mark(false, err)
-		return "", err
-	}
-	s.mark(true, err)
+	// Any failure, including a locked or transient keyring, means the store
+	// cannot currently be relied on. Keep the real error so the UI can tell
+	// "no store" (errors.ErrUnsupported) from "store unavailable" (locked,
+	// permission denied, I/O error, ...).
+	s.mark(false, err)
 	return "", err
 }
 
@@ -56,11 +68,7 @@ func (s *Store) Set(key, value string) error {
 	}
 	err := s.mod.Set(key, []byte(value))
 	if err != nil {
-		if errors.Is(err, errors.ErrUnsupported) {
-			s.mark(false, err)
-		} else {
-			s.mark(true, err)
-		}
+		s.mark(false, err)
 		return err
 	}
 	s.mark(true, nil)
@@ -74,15 +82,14 @@ func (s *Store) Delete(key string) error {
 		s.mark(true, nil)
 		return nil
 	}
-	if errors.Is(err, errors.ErrUnsupported) {
-		s.mark(false, err)
-		return err
-	}
+	s.mark(false, err)
 	return err
 }
 
 // Available reports whether the credential store has worked. ok is false
-// until a store operation proves otherwise; err explains a failure.
+// until a store operation proves otherwise (or when the latest operation
+// failed); err explains a failure. Callers can distinguish a missing store
+// with errors.Is(err, errors.ErrUnsupported).
 func (s *Store) Available() (ok bool, known bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

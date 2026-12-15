@@ -2,6 +2,7 @@ package pages
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -61,15 +62,19 @@ type SourcesPage struct {
 	opSeq      int
 	opCancel   context.CancelFunc
 
-	confirmRepoDelete *ui.Signal[bool]
+	confirmRepoDelete        *ui.Signal[bool]
+	confirmClearRepoPassword *ui.Signal[bool]
+	confirmClearRESTPassword *ui.Signal[bool]
 }
 
 func NewSourcesPage(svc *lib.Services) *SourcesPage {
 	return &SourcesPage{
 		svc: svc, pageState: newPageState(),
-		repoSel:           newSignal(""),
-		repoEditor:        newRepoEditor(),
-		confirmRepoDelete: newSignal(false),
+		repoSel:                  newSignal(""),
+		repoEditor:               newRepoEditor(),
+		confirmRepoDelete:        newSignal(false),
+		confirmClearRepoPassword: newSignal(false),
+		confirmClearRESTPassword: newSignal(false),
 	}
 }
 
@@ -118,6 +123,14 @@ func (p *SourcesPage) View(cfg config.Config) {
 		"Its jobs will be deleted too. Backup data in the restic repository is not touched.",
 		ui.AlertButton{Label: "Cancel"},
 		ui.AlertButton{Label: "Delete", Destructive: true, OnClick: p.DeleteRepo})
+	ui.AlertDialog(p.confirmClearRepoPassword, "Clear the stored repository password?",
+		"This removes it from the OS credential store and config.json. Backups fail until you set a new password.",
+		ui.AlertButton{Label: "Cancel"},
+		ui.AlertButton{Label: "Clear password", Destructive: true, OnClick: p.ClearRepoPassword})
+	ui.AlertDialog(p.confirmClearRESTPassword, "Clear the stored REST password?",
+		"This removes it from the OS credential store and config.json.",
+		ui.AlertButton{Label: "Cancel"},
+		ui.AlertButton{Label: "Clear REST password", Destructive: true, OnClick: p.ClearRESTPassword})
 }
 
 // --- list / editor loading ----------------------------------------------
@@ -302,8 +315,11 @@ func (p *SourcesPage) SaveRepo() {
 		if err := p.svc.Secrets.Set(config.RepoPasswordKey(id), typedPassword); err == nil {
 			typedPassword = ""
 		} else {
-			p.svc.Status.SetKeyringWarning("No OS credential store: repository passwords stay in config.json. Protect that file.")
-			e.Status.Set("Saved without the OS credential store; the password is in config.json.")
+			// Do not leave an older credential-store entry behind that would
+			// take precedence over the new plaintext fallback.
+			_ = p.svc.Secrets.Delete(config.RepoPasswordKey(id))
+			p.svc.Status.SetKeyringWarning(fmt.Sprintf("Credential store unavailable (%v): repository passwords stay in config.json. Protect that file.", err))
+			e.Status.Set(fmt.Sprintf("Saved without the credential store (%v); the password is in config.json.", err))
 		}
 	}
 
@@ -317,8 +333,8 @@ func (p *SourcesPage) SaveRepo() {
 			restPassword = ""
 		} else {
 			restPassword = restUpdate.Password
-			p.svc.Status.SetKeyringWarning("No OS credential store: REST passwords stay in config.json. Protect that file.")
-			e.Status.Set("Saved without the OS credential store; the REST password is in config.json.")
+			p.svc.Status.SetKeyringWarning(fmt.Sprintf("Credential store unavailable (%v): REST passwords stay in config.json. Protect that file.", restUpdate.StoreErr))
+			e.Status.Set(fmt.Sprintf("Saved without the credential store (%v); the REST password is in config.json.", restUpdate.StoreErr))
 		}
 	}
 	ca := strings.TrimSpace(e.CACertPath.Get())
@@ -358,6 +374,99 @@ func (p *SourcesPage) SaveRepo() {
 		e.Status.Set("Saved.")
 	}
 	p.repoSel.Set(id)
+	p.svc.ConfigChanged()
+	p.bump()
+}
+
+// deleteStoredSecret removes a credential-store entry. A missing entry or a
+// platform without a credential store is not an error; a locked or failing
+// store is, so the caller can refuse to leave inconsistent state behind.
+func (p *SourcesPage) deleteStoredSecret(key string) error {
+	if p.svc.Secrets == nil {
+		return nil
+	}
+	err := p.svc.Secrets.Delete(key)
+	if err == nil || errors.Is(err, config.ErrSecretNotFound) || errors.Is(err, errors.ErrUnsupported) {
+		return nil
+	}
+	return err
+}
+
+// ClearRepoPassword removes the stored repository passphrase from both the
+// credential store and config.json.
+func (p *SourcesPage) ClearRepoPassword() {
+	p.confirmClearRepoPassword.Set(false)
+	e := &p.repoEditor
+	if e.ID == "" {
+		return
+	}
+	id := e.ID
+	if err := p.deleteStoredSecret(config.RepoPasswordKey(id)); err != nil {
+		e.Status.Set("Could not clear repository password: " + err.Error())
+		p.bump()
+		return
+	}
+	err := p.svc.Store.Update(func(c *config.Config) error {
+		if repo := c.FindRepository(id); repo != nil {
+			repo.Password = ""
+		}
+		return nil
+	})
+	if err != nil {
+		e.Status.Set("Clear failed: " + err.Error())
+		p.bump()
+		return
+	}
+	e.Password.Set("")
+	e.Status.Set("Stored repository password cleared.")
+	p.svc.ConfigChanged()
+	p.bump()
+}
+
+// ClearRESTPassword removes the stored rest-server password from both the
+// credential store and config.json, including any legacy credentials
+// embedded in the location URL.
+func (p *SourcesPage) ClearRESTPassword() {
+	p.confirmClearRESTPassword.Set(false)
+	e := &p.repoEditor
+	if e.ID == "" {
+		return
+	}
+	id := e.ID
+	if err := p.deleteStoredSecret(config.RepoRESTPasswordKey(id)); err != nil {
+		e.Status.Set("Could not clear REST password: " + err.Error())
+		p.bump()
+		return
+	}
+	err := p.svc.Store.Update(func(c *config.Config) error {
+		repo := c.FindRepository(id)
+		if repo == nil {
+			return nil
+		}
+		repo.RestPassword = ""
+		if creds, err := restic.ParseRESTCredentials(repo.Location); err == nil {
+			repo.Location = creds.RepoUrl
+			if creds.Username != "" && repo.RestUsername == "" {
+				repo.RestUsername = creds.Username
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		e.Status.Set("Clear failed: " + err.Error())
+		p.bump()
+		return
+	}
+	e.RestPassword.Set("")
+	if loc := lib.NormalizeLocation(e.Location.Get()); loc != "" {
+		if creds, err := restic.ParseRESTCredentials(loc); err == nil {
+			e.Location.Set(creds.RepoUrl)
+			if creds.Username != "" && strings.TrimSpace(e.RestUsername.Get()) == "" {
+				e.RestUsername.Set(creds.Username)
+			}
+		}
+	}
+	e.Status.Set("Stored REST password cleared.")
 	p.svc.ConfigChanged()
 	p.bump()
 }
@@ -524,13 +633,23 @@ func (p *SourcesPage) repoForm() {
 				ui.TextInput(e.Location).Placeholder("rest:https://restic.example.com/myrepo/")
 			}).Description("Use rest: for rest-server. sftp:, s3: and rclone: pass through to restic.")
 			ui.Field("Password", func() {
-				ui.TextInput(e.Password).Password(true).Placeholder("Leave blank to keep the stored password")
+				ui.Row().Style(styles.FieldRow).Children(func() {
+					ui.TextInput(e.Password).Password(true).Placeholder("Leave blank to keep the stored password").Style(styles.Grow)
+					ui.Button("Clear").Disabled(func() bool { return e.Busy.Get() || e.ID == "" }).OnClick(func() {
+						p.confirmClearRepoPassword.Set(true)
+					})
+				})
 			}).Description("Stored in the OS credential store when available.")
 			ui.Field("REST username", func() {
 				ui.TextInput(e.RestUsername).Placeholder("rest-server user (optional)")
 			})
 			ui.Field("REST password", func() {
-				ui.TextInput(e.RestPassword).Password(true).Placeholder("Leave blank to keep the stored password")
+				ui.Row().Style(styles.FieldRow).Children(func() {
+					ui.TextInput(e.RestPassword).Password(true).Placeholder("Leave blank to keep the stored password").Style(styles.Grow)
+					ui.Button("Clear").Disabled(func() bool { return e.Busy.Get() || e.ID == "" }).OnClick(func() {
+						p.confirmClearRESTPassword.Set(true)
+					})
+				})
 			})
 			ui.Field("CA certificate", func() {
 				ui.Row().Style(styles.FieldRow).Children(func() {

@@ -30,11 +30,15 @@ func (r repositoryResolver) Resolve(repo config.Repository) (restic.Repository, 
 	if err != nil {
 		return restic.Repository{}, err
 	}
+	restPassword, err := config.ResolveRESTPassword(repo, r.secrets)
+	if err != nil {
+		return restic.Repository{}, err
+	}
 	return restic.Repository{
 		Location:     repo.Location,
 		Password:     password,
 		RESTUsername: firstNonEmpty(repo.RestUsername, cfg.Settings.RestUsername),
-		RESTPassword: config.ResolveRESTPassword(repo, r.secrets),
+		RESTPassword: restPassword,
 		CACertPath:   firstNonEmpty(repo.CACertPath, cfg.Settings.CACertPath),
 		LocalPath:    repo.LocalPath,
 	}, nil
@@ -57,7 +61,11 @@ func (r repositoryResolver) ResolveDraft(repo config.Repository) (restic.Reposit
 	}
 	restPassword := repo.RestPassword
 	if restPassword == "" && repo.ID != "" {
-		restPassword = config.ResolveRESTPassword(repo, r.secrets)
+		var err error
+		restPassword, err = config.ResolveRESTPassword(repo, r.secrets)
+		if err != nil {
+			return restic.Repository{}, err
+		}
 	}
 	return restic.Repository{
 		Location:     repo.Location,

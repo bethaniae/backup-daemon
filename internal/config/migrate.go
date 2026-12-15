@@ -151,46 +151,48 @@ func migrateSecrets(cfg *Config, secrets SecretStore, warn func(string, ...any))
 	return changed
 }
 
-// ResolveRepositoryPassword returns the repository passphrase, preferring
-// the credential store and falling back to the plaintext field.
+// ResolveRepositoryPassword returns the repository passphrase. A plaintext
+// fallback in config.json is authoritative when present: the app only keeps
+// it there after failing to write the credential store, so it is newer than
+// any stale credential-store entry. Otherwise the credential store is used.
 func ResolveRepositoryPassword(repo Repository, secrets SecretStore) (string, error) {
+	if repo.Password != "" {
+		return repo.Password, nil
+	}
 	if secrets != nil {
 		pw, err := secrets.Get(RepoPasswordKey(repo.ID))
 		switch {
 		case err == nil && pw != "":
 			return pw, nil
 		case err != nil && !errors.Is(err, ErrSecretNotFound):
-			// A locked keyring is worth surfacing; the plaintext fallback may
-			// still let the run proceed.
-			if repo.Password != "" {
-				return repo.Password, nil
-			}
 			return "", fmt.Errorf("read repository password from the credential store: %w", err)
 		}
-	}
-	if repo.Password != "" {
-		return repo.Password, nil
 	}
 	return "", fmt.Errorf("no password stored for source %q", repo.Name)
 }
 
-// ResolveRESTPassword returns the rest-server password, preferring the
-// credential store and falling back to the plaintext field and credentials
-// embedded in Location.
-func ResolveRESTPassword(repo Repository, secrets SecretStore) string {
+// ResolveRESTPassword returns the rest-server password. Like repository
+// passwords, an explicit plaintext fallback or embedded Location credentials
+// take precedence over the credential store so a failed update can never
+// silently fall back to an older stored secret. A non-not-found
+// credential-store error is reported when no other value is available.
+func ResolveRESTPassword(repo Repository, secrets SecretStore) (string, error) {
+	if repo.RestPassword != "" {
+		return repo.RestPassword, nil
+	}
+	if creds, err := restic.ParseRESTCredentials(repo.Location); err == nil && creds.Password != "" {
+		return creds.Password, nil
+	}
 	if secrets != nil {
-		if pw, err := secrets.Get(RepoRESTPasswordKey(repo.ID)); err == nil && pw != "" {
-			return pw
+		pw, err := secrets.Get(RepoRESTPasswordKey(repo.ID))
+		if err == nil && pw != "" {
+			return pw, nil
+		}
+		if err != nil && !errors.Is(err, ErrSecretNotFound) {
+			return "", fmt.Errorf("read REST password from the credential store: %w", err)
 		}
 	}
-	if repo.RestPassword != "" {
-		return repo.RestPassword
-	}
-	creds, err := restic.ParseRESTCredentials(repo.Location)
-	if err != nil {
-		return ""
-	}
-	return creds.Password
+	return "", nil
 }
 
 // ResolveRESTUsername returns the rest-server username from the repository

@@ -16,9 +16,11 @@ import (
 )
 
 type memSecrets struct {
-	mu       sync.Mutex
-	m        map[string]string
-	disabled bool
+	mu        sync.Mutex
+	m         map[string]string
+	disabled  bool
+	setErr    error
+	deleteErr error
 }
 
 func (s *memSecrets) Get(key string) (string, error) {
@@ -40,6 +42,9 @@ func (s *memSecrets) Set(key, value string) error {
 	if s.disabled {
 		return os.ErrPermission
 	}
+	if s.setErr != nil {
+		return s.setErr
+	}
 	if s.m == nil {
 		s.m = map[string]string{}
 	}
@@ -50,6 +55,9 @@ func (s *memSecrets) Set(key, value string) error {
 func (s *memSecrets) Delete(key string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.deleteErr != nil {
+		return s.deleteErr
+	}
 	delete(s.m, key)
 	return nil
 }
