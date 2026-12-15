@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -55,6 +56,10 @@ type SourcesPage struct {
 	repoSel *ui.Signal[string]
 
 	repoEditor repoEditor
+	opMu       sync.Mutex
+	editorGen  int
+	opSeq      int
+	opCancel   context.CancelFunc
 
 	confirmRepoDelete *ui.Signal[bool]
 }
@@ -117,18 +122,69 @@ func (p *SourcesPage) View(cfg config.Config) {
 
 // --- list / editor loading ----------------------------------------------
 
+// cancelOp invalidation is done under opMu because a finished operation may
+// check its generation from a background goroutine in headless tests.
+func (p *SourcesPage) cancelOpLocked() {
+	p.opSeq++
+	if p.opCancel != nil {
+		p.opCancel()
+		p.opCancel = nil
+	}
+}
+
+// beginOp begins a cancellable operation and returns its context, sequence
+// and the editor generation it belongs to.
+func (p *SourcesPage) beginOp(timeout time.Duration) (context.Context, int, int, context.CancelFunc) {
+	p.opMu.Lock()
+	defer p.opMu.Unlock()
+	if p.opCancel != nil {
+		p.opCancel()
+		p.opCancel = nil
+	}
+	p.opSeq++
+	seq := p.opSeq
+	gen := p.editorGen
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	p.opCancel = cancel
+	return ctx, seq, gen, cancel
+}
+
+// withCurrentOp runs fn while holding the operation lock only if seq/gen are
+// still current. This keeps a stale completion from racing with a switch.
+func (p *SourcesPage) withCurrentOp(seq, gen int, fn func()) bool {
+	p.opMu.Lock()
+	defer p.opMu.Unlock()
+	if seq != p.opSeq || gen != p.editorGen {
+		return false
+	}
+	p.opCancel = nil
+	fn()
+	return true
+}
+
+// editorChanged invalidates the editor identity and cancels any operation tied
+// to the previous selection.
+func (p *SourcesPage) editorChanged() {
+	p.opMu.Lock()
+	defer p.opMu.Unlock()
+	p.editorGen++
+	p.cancelOpLocked()
+}
+
 func (p *SourcesPage) Ensure(cfg config.Config) {
 	repos := cfg.Repositories
 	e := &p.repoEditor
 	if len(repos) == 0 {
 		p.repoSel.Set("")
 		if !e.Loaded {
+			p.editorChanged()
 			*e = newRepoEditor()
 			e.Loaded = true
 		}
 		return
 	}
 	if e.Loaded && e.ID != "" && cfg.FindRepository(e.ID) == nil {
+		p.editorChanged()
 		*e = newRepoEditor()
 	}
 	if !e.Loaded {
@@ -140,6 +196,7 @@ func (p *SourcesPage) Ensure(cfg config.Config) {
 }
 
 func (p *SourcesPage) LoadRepo(r config.Repository) {
+	p.editorChanged()
 	e := &p.repoEditor
 	location := lib.RedactLocation(r.Location)
 	restUser := r.RestUsername
@@ -187,6 +244,7 @@ func (p *SourcesPage) SelectedID(cfg config.Config) string {
 }
 
 func (p *SourcesPage) NewRepo() {
+	p.editorChanged()
 	p.repoSel.Set("")
 	loc := ""
 	restUser := ""
@@ -334,6 +392,7 @@ func (p *SourcesPage) DeleteRepo() {
 	_ = p.svc.Secrets.Delete(config.RepoPasswordKey(id))
 	_ = p.svc.Secrets.Delete(config.RepoRESTPasswordKey(id))
 
+	p.editorChanged()
 	p.repoEditor = newRepoEditor()
 	p.repoSel.Set("")
 	p.svc.ConfigChanged()
@@ -356,13 +415,16 @@ func (p *SourcesPage) editorRepository() config.Repository {
 }
 
 func (p *SourcesPage) testRepo() {
+	if !p.repoEditor.Loaded || p.repoEditor.ID == "" {
+		return
+	}
 	e := &p.repoEditor
 	repo := p.editorRepository()
+	ctx, seq, gen, cancel := p.beginOp(30 * time.Second)
 	e.Busy.Set(true)
 	e.Status.Set("Testing connection…")
 	p.bump()
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		ok := false
 		var err error
@@ -373,28 +435,33 @@ func (p *SourcesPage) testRepo() {
 			ok = p.svc.Restic.IsInitialized(ctx, resolved)
 		}
 		p.svc.Host.Update(func() {
-			e.Busy.Set(false)
-			switch {
-			case err != nil:
-				e.Status.Set("Error: " + err.Error())
-			case ok:
-				e.Status.Set("Connection OK (source exists).")
-			default:
-				e.Status.Set("Source not found. Use Initialize source to create it.")
-			}
-			p.bump()
+			p.withCurrentOp(seq, gen, func() {
+				e.Busy.Set(false)
+				switch {
+				case err != nil:
+					e.Status.Set("Error: " + err.Error())
+				case ok:
+					e.Status.Set("Connection OK (source exists).")
+				default:
+					e.Status.Set("Source not found. Use Initialize source to create it.")
+				}
+				p.bump()
+			})
 		})
 	}()
 }
 
 func (p *SourcesPage) initRepo() {
+	if !p.repoEditor.Loaded || p.repoEditor.ID == "" {
+		return
+	}
 	e := &p.repoEditor
 	repo := p.editorRepository()
+	ctx, seq, gen, cancel := p.beginOp(2 * time.Minute)
 	e.Busy.Set(true)
 	e.Status.Set("Initializing remote source… (your local copy is not touched)")
 	p.bump()
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		var result restic.InitResult
 		var err error
@@ -405,18 +472,20 @@ func (p *SourcesPage) initRepo() {
 			result, err = p.svc.Restic.Init(ctx, resolved)
 		}
 		p.svc.Host.Update(func() {
-			e.Busy.Set(false)
-			if err != nil {
-				e.Status.Set("Init failed: " + err.Error())
+			p.withCurrentOp(seq, gen, func() {
+				e.Busy.Set(false)
+				if err != nil {
+					e.Status.Set("Init failed: " + err.Error())
+					p.bump()
+					return
+				}
+				e.Status.Set(result.Message)
 				p.bump()
-				return
-			}
-			e.Status.Set(result.Message)
-			p.bump()
+				if result.Success {
+					p.svc.Notifier.Show("Source", fmt.Sprintf("%s: %s", repo.Name, result.Message), false)
+				}
+			})
 		})
-		if err == nil && result.Success {
-			p.svc.Notifier.Show("Source", fmt.Sprintf("%s: %s", repo.Name, result.Message), false)
-		}
 	}()
 }
 

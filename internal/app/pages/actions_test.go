@@ -364,6 +364,178 @@ func TestInitRepo(t *testing.T) {
 	}
 }
 
+func delayedSourcesServices(t *testing.T) (*lib.Services, *memSecrets, *fakeNotifier, string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture")
+	}
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state")
+	if err := os.MkdirAll(state, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(dir, "restic")
+	body := `#!/bin/sh
+key=$(basename "$RESTIC_REPOSITORY")
+case "$1" in
+  snapshots)
+    touch "$STATE/started-$key"
+    while [ ! -f "$STATE/go-$key" ]; do sleep 0.01; done
+    if [ -f "$STATE/exists-$key" ]; then echo "[]"; rc=0; else echo "Fatal: unable to open config file" >&2; rc=1; fi
+    touch "$STATE/done-$key"
+    exit $rc
+    ;;
+  init)
+    touch "$STATE/init-started-$key"
+    while [ ! -f "$STATE/init-go-$key" ]; do sleep 0.01; done
+    touch "$STATE/init-done-$key"
+    echo "created restic repository"
+    ;;
+  *) echo "unknown command" >&2; exit 1;;
+esac
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sec := &memSecrets{}
+	store, err := config.Open(dir, sec, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Update(func(c *config.Config) error {
+		c.Repositories = append(c.Repositories,
+			config.Repository{ID: "r1", Name: "One", LocalPath: "/data", Location: "/repoA"},
+			config.Repository{ID: "r2", Name: "Two", LocalPath: "/data", Location: "/repoB"},
+		)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"r1", "r2"} {
+		if err := sec.Set(config.RepoPasswordKey(id), "pw"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	svc := restic.New(script, filepath.Join(dir, "cache"))
+	svc.ParentEnv = append(os.Environ(), "STATE="+state)
+	notif := &fakeNotifier{}
+	services := &lib.Services{
+		Store: store, Restic: svc, Secrets: sec, Notifier: notif,
+		Paths: store.Paths(), Host: &lib.UiHost{}, Status: &lib.AppRuntime{},
+	}
+	services.Resolver = lib.NewRepositoryResolver(store, sec)
+	return services, sec, notif, state
+}
+
+func waitForPath(t *testing.T, path string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", path)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestSourcesStaleTestResultDoesNotAffectNewSelection(t *testing.T) {
+	svc, _, _, state := delayedSourcesServices(t)
+	cfg := svc.Config()
+	p := NewSourcesPage(svc)
+	p.LoadRepo(cfg.Repositories[0])
+
+	p.testRepo()
+	waitForPath(t, filepath.Join(state, "started-repoA"))
+
+	// Switch to r2 while r1's test is still running, then start r2's test.
+	p.LoadRepo(cfg.Repositories[1])
+	if err := os.WriteFile(filepath.Join(state, "exists-repoB"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p.testRepo()
+	waitForPath(t, filepath.Join(state, "started-repoB"))
+
+	if err := os.WriteFile(filepath.Join(state, "go-repoA"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	svc.Host.Update(func() {
+		if p.repoEditor.ID != "r2" {
+			t.Errorf("editor switched away from r2: %q", p.repoEditor.ID)
+		}
+		if !p.repoEditor.Busy.Get() {
+			t.Error("stale r1 result cleared r2's busy state")
+		}
+		if got := p.repoEditor.Status.Get(); got != "Testing connection…" {
+			t.Errorf("stale r1 result overwrote r2 status: %q", got)
+		}
+	})
+
+	if err := os.WriteFile(filepath.Join(state, "go-repoB"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	waitPageStatus(t, svc, func() string { return p.repoEditor.Status.Get() }, "Connection OK")
+	waitPageStatus(t, svc, func() string {
+		if p.repoEditor.Busy.Get() {
+			return "busy"
+		}
+		return "idle"
+	}, "idle")
+}
+
+func TestSourcesStaleTestResultDroppedAfterNewRepo(t *testing.T) {
+	svc, _, _, state := delayedSourcesServices(t)
+	cfg := svc.Config()
+	p := NewSourcesPage(svc)
+	p.LoadRepo(cfg.Repositories[0])
+	p.testRepo()
+	waitForPath(t, filepath.Join(state, "started-repoA"))
+
+	p.NewRepo()
+	if err := os.WriteFile(filepath.Join(state, "go-repoA"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	svc.Host.Update(func() {
+		if p.repoEditor.ID != "" || p.repoEditor.Name.Get() != "New Source" {
+			t.Errorf("new editor was changed: ID=%q Name=%q", p.repoEditor.ID, p.repoEditor.Name.Get())
+		}
+		if p.repoEditor.Busy.Get() || p.repoEditor.Status.Get() != "" {
+			t.Errorf("stale result landed on new editor: busy=%v status=%q", p.repoEditor.Busy.Get(), p.repoEditor.Status.Get())
+		}
+	})
+}
+
+func TestSourcesStaleInitResultDroppedAndDoesNotNotify(t *testing.T) {
+	svc, _, notif, state := delayedSourcesServices(t)
+	cfg := svc.Config()
+	p := NewSourcesPage(svc)
+	p.LoadRepo(cfg.Repositories[0])
+	p.initRepo()
+	waitForPath(t, filepath.Join(state, "started-repoA"))
+	if err := os.WriteFile(filepath.Join(state, "go-repoA"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	waitForPath(t, filepath.Join(state, "init-started-repoA"))
+
+	p.LoadRepo(cfg.Repositories[1])
+	if err := os.WriteFile(filepath.Join(state, "init-go-repoA"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	svc.Host.Update(func() {
+		if p.repoEditor.ID != "r2" || p.repoEditor.Busy.Get() || p.repoEditor.Status.Get() != "" {
+			t.Errorf("stale init landed on r2: id=%q busy=%v status=%q", p.repoEditor.ID, p.repoEditor.Busy.Get(), p.repoEditor.Status.Get())
+		}
+		if got := notif.last(); got != "" {
+			t.Errorf("stale init notification = %q", got)
+		}
+	})
+}
+
 func TestRunJobNow(t *testing.T) {
 	svc, sec, notif, state, capture := actionServices(t)
 	if err := os.WriteFile(filepath.Join(state, "init"), nil, 0o644); err != nil {
