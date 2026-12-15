@@ -15,13 +15,17 @@ import (
 // runtime holds the state written by scheduler goroutines and read by views.
 // It is the only app state that needs a mutex: everything else is touched on
 // MyGo's main thread, and config.Store guards its own snapshot.
+type jobRun struct {
+	jobName     string
+	progress    restic.Progress
+	progressSet bool
+}
+
 type AppRuntime struct {
 	mu sync.Mutex
 
-	backing        bool
-	backingJob     string
-	progress       restic.Progress
-	progressSet    bool
+	running        map[string]*jobRun
+	runningOrder   []string
 	recent         []scheduler.RunEntry
 	resticMissing  bool
 	resticVersion  string
@@ -29,10 +33,21 @@ type AppRuntime struct {
 	keyringWarning string
 }
 
+// RunningJob is one job currently backing up.
+type RunningJob struct {
+	JobID         string
+	JobName       string
+	Percent       float64
+	Detail        string
+	Indeterminate bool
+}
+
 // RuntimeState is an immutable snapshot of runtime for the views.
 type RuntimeState struct {
 	Backing        bool
 	BackingJob     string
+	BackingJobs    []string
+	RunningJobs    []RunningJob
 	Percent        float64
 	Detail         string
 	Indeterminate  bool
@@ -46,10 +61,13 @@ type RuntimeState struct {
 // Started records that a job began.
 func (r *AppRuntime) Started(job config.Job) {
 	r.mu.Lock()
-	r.backing = true
-	r.backingJob = job.Name
-	r.progress = restic.Progress{}
-	r.progressSet = false
+	if r.running == nil {
+		r.running = map[string]*jobRun{}
+	}
+	if _, ok := r.running[job.ID]; !ok {
+		r.runningOrder = append(r.runningOrder, job.ID)
+	}
+	r.running[job.ID] = &jobRun{jobName: job.Name}
 	r.mu.Unlock()
 }
 
@@ -59,25 +77,32 @@ func (r *AppRuntime) Progress(job config.Job, p restic.Progress) bool {
 		return false
 	}
 	r.mu.Lock()
-	r.backing = true
-	r.backingJob = job.Name
-	r.progress = p
-	r.progressSet = true
+	if r.running == nil {
+		r.running = map[string]*jobRun{}
+	}
+	run, ok := r.running[job.ID]
+	if !ok {
+		run = &jobRun{jobName: job.Name}
+		r.running[job.ID] = run
+		r.runningOrder = append(r.runningOrder, job.ID)
+	}
+	if job.Name != "" {
+		run.jobName = job.Name
+	}
+	run.progress = p
+	run.progressSet = true
 	r.mu.Unlock()
 	return true
 }
 
-// Finished records a completed run.
+// Finished records a completed run and removes that job from the active set.
 func (r *AppRuntime) Finished(entry scheduler.RunEntry) {
 	r.mu.Lock()
 	r.recent = append(r.recent, entry)
 	if len(r.recent) > 200 {
 		r.recent = r.recent[len(r.recent)-200:]
 	}
-	r.backing = false
-	r.backingJob = ""
-	r.progress = restic.Progress{}
-	r.progressSet = false
+	r.removeRunningLocked(entry.JobID)
 	if entry.Success {
 		r.status = fmt.Sprintf("Last backup: %s (%s)", entry.JobName, entry.TimestampUTC.In(time.Local).Format("Jan 2, 15:04"))
 	} else {
@@ -86,14 +111,28 @@ func (r *AppRuntime) Finished(entry scheduler.RunEntry) {
 	r.mu.Unlock()
 }
 
-// Idle records that no job is running.
-func (r *AppRuntime) Idle() {
+// Idle records that a job is no longer running, leaving other jobs active.
+func (r *AppRuntime) Idle(job config.Job) {
 	r.mu.Lock()
-	r.backing = false
-	r.backingJob = ""
-	r.progress = restic.Progress{}
-	r.progressSet = false
+	r.removeRunningLocked(job.ID)
 	r.mu.Unlock()
+}
+
+func (r *AppRuntime) removeRunningLocked(jobID string) {
+	if r.running == nil {
+		return
+	}
+	if _, ok := r.running[jobID]; !ok {
+		return
+	}
+	delete(r.running, jobID)
+	kept := r.runningOrder[:0]
+	for _, id := range r.runningOrder {
+		if id != jobID {
+			kept = append(kept, id)
+		}
+	}
+	r.runningOrder = kept
 }
 
 // ResticChecked records the result of probing the restic binary.
@@ -122,18 +161,41 @@ func (r *AppRuntime) SetKeyringWarning(msg string) {
 func (r *AppRuntime) Snapshot() RuntimeState {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return RuntimeState{
-		Backing:        r.backing,
-		BackingJob:     r.backingJob,
-		Percent:        r.progress.PercentDone * 100,
-		Detail:         progressDetail(r.progress),
-		Indeterminate:  !r.progressSet || r.progress.TotalBytes <= 0 || r.progress.PercentDone <= 0,
+	state := RuntimeState{
+		Backing:        len(r.running) > 0,
+		Indeterminate:  true,
 		Recent:         append([]scheduler.RunEntry(nil), r.recent...),
 		ResticMissing:  r.resticMissing,
 		ResticVersion:  r.resticVersion,
 		Status:         r.status,
 		KeyringWarning: r.keyringWarning,
 	}
+	for _, id := range r.runningOrder {
+		run, ok := r.running[id]
+		if !ok {
+			continue
+		}
+		percent := run.progress.PercentDone * 100
+		detail := progressDetail(run.progress)
+		indeterminate := !run.progressSet || run.progress.TotalBytes <= 0 || run.progress.PercentDone <= 0
+		state.BackingJobs = append(state.BackingJobs, run.jobName)
+		state.RunningJobs = append(state.RunningJobs, RunningJob{
+			JobID:         id,
+			JobName:       run.jobName,
+			Percent:       percent,
+			Detail:        detail,
+			Indeterminate: indeterminate,
+		})
+		if len(state.RunningJobs) == 1 {
+			state.Percent = percent
+			state.Detail = detail
+			state.Indeterminate = indeterminate
+		}
+	}
+	if len(state.BackingJobs) > 0 {
+		state.BackingJob = strings.Join(state.BackingJobs, ", ")
+	}
+	return state
 }
 
 func progressDetail(p restic.Progress) string {

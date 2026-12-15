@@ -1,12 +1,17 @@
 package app
 
 import (
+	"context"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/bethaniae/backup-daemon/internal/app/lib"
+	"github.com/bethaniae/backup-daemon/internal/config"
 	"github.com/bethaniae/backup-daemon/internal/restic"
+	"github.com/bethaniae/backup-daemon/internal/scheduler"
 )
 
 func TestCheckResticMissing(t *testing.T) {
@@ -19,6 +24,116 @@ func TestCheckResticMissing(t *testing.T) {
 	}
 	if !strings.Contains(state.Status, "restic not found") {
 		t.Errorf("status = %q", state.Status)
+	}
+}
+
+func TestTrayToolTipFollowsAggregateState(t *testing.T) {
+	if got := trayToolTip(lib.RuntimeState{Backing: true, BackingJob: "Daily, Weekly"}); got != "Backing up: Daily, Weekly" {
+		t.Errorf("tooltip = %q", got)
+	}
+	if got := trayToolTip(lib.RuntimeState{}); got != "Backup Manager" {
+		t.Errorf("idle tooltip = %q", got)
+	}
+}
+
+type appTestNotifier struct {
+	mu     sync.Mutex
+	titles []string
+}
+
+func (n *appTestNotifier) Show(title, body string, isError bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.titles = append(n.titles, title)
+}
+
+func (n *appTestNotifier) SetEnabled(bool) {}
+
+func (n *appTestNotifier) last() string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if len(n.titles) == 0 {
+		return ""
+	}
+	return n.titles[len(n.titles)-1]
+}
+
+type appBlockingRunner struct {
+	mu      sync.Mutex
+	started []string
+	release chan struct{}
+}
+
+func (r *appBlockingRunner) Backup(ctx context.Context, repo restic.Repository, job restic.BackupJob, progress func(restic.Progress)) (restic.BackupResult, error) {
+	r.mu.Lock()
+	r.started = append(r.started, strings.Join(job.Tags, ","))
+	r.mu.Unlock()
+	select {
+	case <-r.release:
+		return restic.BackupResult{}, nil
+	case <-ctx.Done():
+		return restic.BackupResult{}, ctx.Err()
+	}
+}
+
+func (r *appBlockingRunner) startedCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.started)
+}
+
+func TestSyncNowPicksIdleEnabledJob(t *testing.T) {
+	a := testApp(t)
+	notif := &appTestNotifier{}
+	runner := &appBlockingRunner{release: make(chan struct{})}
+	_ = a.Store.Update(func(c *config.Config) error {
+		c.Repositories = append(c.Repositories, config.Repository{
+			ID: "r1", Name: "R", LocalPath: t.TempDir(), Location: "/repo", Password: "pw",
+		})
+		c.Jobs = append(c.Jobs,
+			config.Job{ID: "j1", Name: "One", RepositoryID: "r1", Enabled: true, Tags: []string{"one"}},
+			config.Job{ID: "j2", Name: "Two", RepositoryID: "r1", Enabled: true, Tags: []string{"two"}},
+		)
+		return nil
+	})
+	a.Notifier = notif
+	a.Sched = scheduler.New(scheduler.Options{
+		Store: a.Store, Runner: runner, Notifier: notif,
+		Resolver: a.Resolver.Resolve,
+		Events: scheduler.Events{
+			Started: a.onBackupStarted, Progress: a.onBackupProgress,
+			Finished: a.onBackupFinished, Idle: a.onBackupIdle,
+		},
+	})
+	if !a.Sched.RunNow("j1") {
+		t.Fatal("first job did not start")
+	}
+	waitFor(t, func() bool { return runner.startedCount() == 1 })
+
+	a.syncNow()
+	waitFor(t, func() bool { return runner.startedCount() == 2 })
+	if !a.Sched.IsRunning("j1") || !a.Sched.IsRunning("j2") {
+		t.Fatalf("both jobs should be running")
+	}
+
+	// With every enabled job busy, syncNow reports that clearly.
+	a.syncNow()
+	if got := notif.last(); got != "Backup already running" {
+		t.Errorf("notification = %q, want Backup already running", got)
+	}
+	close(runner.release)
+	waitFor(t, func() bool { return !a.Sched.IsRunning("j1") && !a.Sched.IsRunning("j2") })
+	a.Sched.Stop()
+}
+
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal("condition not met in time")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 

@@ -3,7 +3,6 @@ package app
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 
 	"github.com/egoist/mygo"
@@ -162,9 +161,7 @@ func (a *App) publishStatus() {
 
 func (a *App) onBackupStarted(job config.Job) {
 	a.Status.Started(job)
-	if a.tray != nil {
-		a.tray.SetToolTip("Backing up: " + job.Name)
-	}
+	a.setTrayToolTip(a.Status.Snapshot())
 	a.uiUpdate(func() {
 		a.jobs.BackupStarted(job)
 		a.status.Set(a.Status.Snapshot())
@@ -179,9 +176,7 @@ func (a *App) onBackupProgress(job config.Job, p restic.Progress) {
 
 func (a *App) onBackupFinished(entry scheduler.RunEntry) {
 	a.Status.Finished(entry)
-	if a.tray != nil {
-		a.tray.SetToolTip("Backup Manager")
-	}
+	a.setTrayToolTip(a.Status.Snapshot())
 	a.uiUpdate(func() {
 		a.jobs.BackupFinished(entry)
 		// The snapshots on the Backups page are now stale.
@@ -192,11 +187,22 @@ func (a *App) onBackupFinished(entry scheduler.RunEntry) {
 }
 
 func (a *App) onBackupIdle(job config.Job) {
-	a.Status.Idle()
-	if a.tray != nil {
-		a.tray.SetToolTip("Backup Manager")
-	}
+	a.Status.Idle(job)
+	a.setTrayToolTip(a.Status.Snapshot())
 	a.publishStatus()
+}
+
+func (a *App) setTrayToolTip(state lib.RuntimeState) {
+	if a.tray != nil {
+		a.tray.SetToolTip(trayToolTip(state))
+	}
+}
+
+func trayToolTip(state lib.RuntimeState) string {
+	if state.Backing {
+		return "Backing up: " + state.BackingJob
+	}
+	return "Backup Manager"
 }
 
 // --- restic plumbing -----------------------------------------------------
@@ -209,13 +215,21 @@ func (a *App) checkRestic() {
 
 func (a *App) syncNow() {
 	cfg := a.Config()
+	enabled := 0
 	for _, job := range cfg.Jobs {
 		if !job.Enabled {
 			continue
 		}
-		if !a.Sched.RunNow(job.ID) {
-			a.Notifier.Show("Backup already running", fmt.Sprintf("'%s' is already running.", job.Name), true)
+		enabled++
+		if a.Sched.IsRunning(job.ID) {
+			continue
 		}
+		if a.Sched.RunNow(job.ID) {
+			return
+		}
+	}
+	if enabled > 0 {
+		a.Notifier.Show("Backup already running", "All enabled backup jobs are already running.", true)
 		return
 	}
 	a.Notifier.Show("Nothing to sync", "Add a backup job on the Jobs tab first.", true)
