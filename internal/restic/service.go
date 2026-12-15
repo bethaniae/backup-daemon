@@ -199,12 +199,24 @@ func (s *Service) Backup(ctx context.Context, repo Repository, job BackupJob, pr
 		}
 	}
 	scanErr := scanner.Err()
+	if scanErr != nil {
+		// Stop the child before Wait: it may still be writing to stdout and
+		// would otherwise block forever on the full pipe.
+		terminateCommand(cmd)
+	}
 	waitErr := cmd.Wait()
-	if waitErr != nil {
-		return result, fmt.Errorf("restic backup (%s): %s", strings.Join(all, " "), normalizeError(stderr.String()))
+	if ctx.Err() != nil {
+		return result, ctx.Err()
 	}
 	if scanErr != nil {
 		return result, fmt.Errorf("read restic progress: %w", scanErr)
+	}
+	if waitErr != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = eventErr
+		}
+		return result, fmt.Errorf("restic backup (%s): %s", strings.Join(all, " "), normalizeError(msg))
 	}
 	if eventErr != "" {
 		return result, errors.New(eventErr)
@@ -259,7 +271,17 @@ func (s *Service) Check(ctx context.Context, repo Repository, progress func(stri
 			progress(line)
 		}
 	}
+	scanErr := scanner.Err()
+	if scanErr != nil {
+		terminateCommand(cmd)
+	}
 	err = cmd.Wait()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if scanErr != nil {
+		return fmt.Errorf("read restic check output: %w", scanErr)
+	}
 	if err != nil {
 		msg := strings.Join(last, "\n")
 		if msg == "" {
@@ -296,6 +318,7 @@ func (s *Service) Nodes(ctx context.Context, repo Repository, snapshotID string)
 	}
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	var scanErr error
 	for scanner.Scan() {
 		line := bytes.TrimSpace(scanner.Bytes())
 		if len(line) == 0 {
@@ -303,7 +326,11 @@ func (s *Service) Nodes(ctx context.Context, repo Repository, snapshotID string)
 		}
 		var node Node
 		if err := json.Unmarshal(line, &node); err != nil {
-			continue
+			if scanErr == nil {
+				scanErr = fmt.Errorf("decode restic ls line %q: %w", line, err)
+				terminateCommand(cmd)
+			}
+			break
 		}
 		if len(node.Nodes) > 0 {
 			for _, n := range node.Nodes {
@@ -313,13 +340,21 @@ func (s *Service) Nodes(ctx context.Context, repo Repository, snapshotID string)
 			add(node)
 		}
 	}
-	scanErr := scanner.Err()
+	if scanErr == nil {
+		scanErr = scanner.Err()
+		if scanErr != nil {
+			terminateCommand(cmd)
+		}
+	}
 	waitErr := cmd.Wait()
-	if waitErr != nil {
-		return nil, fmt.Errorf("restic ls: %s", normalizeError(stderr.String()))
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	if scanErr != nil {
 		return nil, fmt.Errorf("read restic ls: %w", scanErr)
+	}
+	if waitErr != nil {
+		return nil, fmt.Errorf("restic ls: %s", normalizeError(stderr.String()))
 	}
 	return nodes, nil
 }

@@ -3,11 +3,13 @@ package restic
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseRESTCredentials(t *testing.T) {
@@ -249,5 +251,93 @@ func TestBackendOf(t *testing.T) {
 		if got := BackendOf(loc); got != want {
 			t.Errorf("BackendOf(%q) = %q, want %q", loc, got, want)
 		}
+	}
+}
+
+func TestBackupScannerFailureDoesNotHang(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture")
+	}
+	// More than the 4 MiB scanner limit on a single line; the child keeps
+	// writing after the scanner stops, which used to deadlock Wait.
+	svc := fakeRestic(t, `dd if=/dev/zero bs=1024 count=5000 2>/dev/null | tr '\0' a
+echo`)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := svc.Backup(ctx, Repository{Location: "/repo"}, BackupJob{LocalPath: t.TempDir()}, nil)
+	if err == nil || !strings.Contains(err.Error(), "read restic progress") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestBackupFallsBackToErrorEventWhenStderrEmpty(t *testing.T) {
+	svc := fakeRestic(t, `echo '{"message_type":"error","error":"disk full"}'
+exit 1`)
+	_, err := svc.Backup(context.Background(), Repository{Location: "/repo"}, BackupJob{LocalPath: t.TempDir()}, nil)
+	if err == nil || !strings.Contains(err.Error(), "disk full") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestBackupCancellationReturnsContextError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture")
+	}
+	svc := fakeRestic(t, `sleep 30`)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	_, err := svc.Backup(ctx, Repository{Location: "/repo"}, BackupJob{LocalPath: t.TempDir()}, nil)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want deadline exceeded", err)
+	}
+}
+
+func TestCheckReportsFailureAndScannerError(t *testing.T) {
+	svc := fakeRestic(t, `echo 'one problem' >&2
+exit 1`)
+	err := svc.Check(context.Background(), Repository{Location: "/repo"}, nil)
+	if err == nil || !strings.Contains(err.Error(), "one problem") {
+		t.Fatalf("err = %v", err)
+	}
+
+	svc = fakeRestic(t, `dd if=/dev/zero bs=1024 count=2000 2>/dev/null | tr '\0' a >&2
+echo`)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err = svc.Check(ctx, Repository{Location: "/repo"}, nil)
+	if err == nil || !strings.Contains(err.Error(), "read restic check output") {
+		t.Fatalf("oversized line err = %v", err)
+	}
+
+	svc = fakeRestic(t, `sleep 30`)
+	ctx, cancel = context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	err = svc.Check(ctx, Repository{Location: "/repo"}, nil)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("cancel err = %v", err)
+	}
+}
+
+func TestNodesReportsMalformedJSONAndFailure(t *testing.T) {
+	svc := fakeRestic(t, `echo '{"path":"/a"}'
+echo 'not json'`)
+	_, err := svc.Nodes(context.Background(), Repository{Location: "/repo"}, "snap")
+	if err == nil || !strings.Contains(err.Error(), "decode restic ls") {
+		t.Fatalf("err = %v", err)
+	}
+
+	svc = fakeRestic(t, `echo 'ls broke' >&2
+exit 1`)
+	_, err = svc.Nodes(context.Background(), Repository{Location: "/repo"}, "snap")
+	if err == nil || !strings.Contains(err.Error(), "ls broke") {
+		t.Fatalf("err = %v", err)
+	}
+
+	svc = fakeRestic(t, `sleep 30`)
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	_, err = svc.Nodes(ctx, Repository{Location: "/repo"}, "snap")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("cancel err = %v", err)
 	}
 }
