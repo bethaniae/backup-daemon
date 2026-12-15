@@ -2,6 +2,7 @@ package pages
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"time"
@@ -38,6 +39,9 @@ type BackupsPage struct {
 	contentsGen     int
 
 	status *ui.Signal[string]
+
+	restoreCancel context.CancelFunc
+	restoreGen    int
 }
 
 func NewBackupsPage(svc *lib.Services) *BackupsPage {
@@ -94,6 +98,9 @@ func (p *BackupsPage) View(cfg config.Config) {
 				ui.Button("Pull a copy (restore)").
 					Disabled(func() bool { return p.snapBusy || p.snapSel.Get() == "" }).
 					OnClick(p.restoreSelected)
+				ui.Show(func() bool { return p.restoreCancel != nil }, func() {
+					ui.Button("Cancel").OnClick(p.cancelRestore)
+				})
 				ui.Button("Refresh").Disabled(func() bool { return p.snapBusy }).OnClick(func() {
 					p.snapRepoLoaded = ""
 					p.status.Set("")
@@ -218,8 +225,8 @@ func (p *BackupsPage) loadSnapshots(repoID string) {
 	p.bump()
 
 	repoCopy := *repo
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	p.svc.Go(func() {
+		ctx, cancel := context.WithTimeout(p.svc.Context(), 60*time.Second)
 		defer cancel()
 		var snaps []restic.Snapshot
 		var err error
@@ -261,7 +268,7 @@ func (p *BackupsPage) loadSnapshots(repoID string) {
 			p.bump()
 			p.loadContents()
 		})
-	}()
+	})
 }
 
 func (p *BackupsPage) loadContents() {
@@ -283,8 +290,8 @@ func (p *BackupsPage) loadContents() {
 	p.contents = nil
 	p.contentSel.Set("")
 	p.bump()
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	p.svc.Go(func() {
+		ctx, cancel := context.WithTimeout(p.svc.Context(), 90*time.Second)
 		defer cancel()
 		var files []string
 		var err error
@@ -311,7 +318,7 @@ func (p *BackupsPage) loadContents() {
 			}
 			p.bump()
 		})
-	}()
+	})
 }
 
 func (p *BackupsPage) snapshotByID(id string) *restic.Snapshot {
@@ -347,17 +354,38 @@ func (p *BackupsPage) restoreSelected() {
 		shortID = lib.ShortID(snap.ID)
 	}
 
-	go func() {
+	p.restoreGen++
+	gen := p.restoreGen
+	p.svc.Go(func() {
+		ctx, cancel := context.WithCancel(p.svc.Context())
+		defer cancel()
 		target, err := p.svc.Host.ChooseFolder("Choose where to copy the backup", initial)
 		if err != nil {
-			p.svc.Host.Update(func() { p.status.Set("Folder picker failed: " + err.Error()) })
+			p.svc.Host.Update(func() {
+				p.status.Set("Folder picker failed: " + err.Error())
+				p.bump()
+			})
 			return
 		}
 		if target == "" {
 			return
 		}
+		if ctx.Err() != nil {
+			p.svc.Host.Update(func() {
+				if gen != p.restoreGen {
+					return
+				}
+				p.status.Set("Restore cancelled.")
+				p.bump()
+			})
+			return
+		}
 		p.svc.Host.Update(func() {
+			if gen != p.restoreGen {
+				return
+			}
 			p.snapBusy = true
+			p.restoreCancel = cancel
 			p.status.Set("Copying backup to " + target + "…")
 			p.bump()
 		})
@@ -366,12 +394,20 @@ func (p *BackupsPage) restoreSelected() {
 		if rerr != nil {
 			err = rerr
 		} else {
-			err = p.svc.Restic.Restore(context.Background(), resolved, snapshotID, target, nil)
+			err = p.svc.Restic.Restore(ctx, resolved, snapshotID, target, nil)
 		}
 		p.svc.Host.Update(func() {
+			if gen != p.restoreGen {
+				return
+			}
 			p.snapBusy = false
+			p.restoreCancel = nil
 			if err != nil {
-				p.status.Set("Restore failed: " + err.Error())
+				if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+					p.status.Set("Restore cancelled.")
+				} else {
+					p.status.Set("Restore failed: " + err.Error())
+				}
 				p.bump()
 				return
 			}
@@ -381,5 +417,14 @@ func (p *BackupsPage) restoreSelected() {
 		if err == nil {
 			p.svc.Notifier.Show("Copy complete", fmt.Sprintf("Restored backup %s to %s.", shortID, target), false)
 		}
-	}()
+	})
+}
+
+func (p *BackupsPage) cancelRestore() {
+	if p.restoreCancel == nil {
+		return
+	}
+	p.restoreCancel()
+	p.status.Set("Cancelling restore…")
+	p.bump()
 }

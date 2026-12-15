@@ -85,7 +85,7 @@ func (s *Service) Version(ctx context.Context) (string, error) {
 	configureProcess(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err != nil {
+	if err := runCommand(cmd); err != nil {
 		return "", fmt.Errorf("restic version: %s", normalizeError(stderr.String()))
 	}
 	return strings.TrimSpace(stdout.String()), nil
@@ -160,7 +160,7 @@ func (s *Service) Backup(ctx context.Context, repo Repository, job BackupJob, pr
 	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
+	if err := startCommand(cmd); err != nil {
 		return BackupResult{}, fmt.Errorf("start restic: %w", err)
 	}
 	defer func() {
@@ -205,6 +205,7 @@ func (s *Service) Backup(ctx context.Context, repo Repository, job BackupJob, pr
 		terminateCommand(cmd)
 	}
 	waitErr := cmd.Wait()
+	cleanupCommand(cmd)
 	if ctx.Err() != nil {
 		return result, ctx.Err()
 	}
@@ -252,7 +253,7 @@ func (s *Service) Check(ctx context.Context, repo Repository, progress func(stri
 	}
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
-	if err := cmd.Start(); err != nil {
+	if err := startCommand(cmd); err != nil {
 		return fmt.Errorf("start restic: %w", err)
 	}
 	scanner := bufio.NewScanner(stderr)
@@ -276,6 +277,7 @@ func (s *Service) Check(ctx context.Context, repo Repository, progress func(stri
 		terminateCommand(cmd)
 	}
 	err = cmd.Wait()
+	cleanupCommand(cmd)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -301,7 +303,7 @@ func (s *Service) Nodes(ctx context.Context, repo Repository, snapshotID string)
 	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
+	if err := startCommand(cmd); err != nil {
 		return nil, fmt.Errorf("start restic: %w", err)
 	}
 	var nodes []Node
@@ -347,6 +349,7 @@ func (s *Service) Nodes(ctx context.Context, repo Repository, snapshotID string)
 		}
 	}
 	waitErr := cmd.Wait()
+	cleanupCommand(cmd)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -383,7 +386,7 @@ func (s *Service) Dump(ctx context.Context, repo Repository, snapshotID, path st
 	cmd, all := s.command(ctx, repo, "dump", snapshotID, path)
 	var stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = w, &stderr
-	if err := cmd.Run(); err != nil {
+	if err := runCommand(cmd); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -496,7 +499,7 @@ func (s *Service) output(ctx context.Context, repo Repository, args ...string) (
 	cmd, all := s.command(ctx, repo, args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err != nil {
+	if err := runCommand(cmd); err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}

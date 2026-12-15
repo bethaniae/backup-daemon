@@ -1,7 +1,10 @@
 package lib
 
 import (
+	"context"
 	"log/slog"
+	"sync"
+	"time"
 
 	"github.com/bethaniae/backup-daemon/internal/config"
 	"github.com/bethaniae/backup-daemon/internal/restic"
@@ -32,6 +35,14 @@ type Services struct {
 	Host     *UiHost
 	Status   *AppRuntime
 
+	// Ctx is the application's root context. It is cancelled on quit so
+	// page operations and their restic subprocesses stop.
+	Ctx context.Context
+
+	workMu   sync.Mutex
+	workWG   sync.WaitGroup
+	stopping bool
+
 	// onConfigChanged tells the shell that config.json changed, so views
 	// that read the whole config can be made again from the new snapshot.
 	onConfigChanged func()
@@ -47,5 +58,59 @@ func (s *Services) SetConfigChanged(fn func()) { s.onConfigChanged = fn }
 func (s *Services) ConfigChanged() {
 	if s != nil && s.onConfigChanged != nil {
 		s.onConfigChanged()
+	}
+}
+
+// Context returns the application's root context, or a background context
+// when a headless test did not set one.
+func (s *Services) Context() context.Context {
+	if s != nil && s.Ctx != nil {
+		return s.Ctx
+	}
+	return context.Background()
+}
+
+// Go starts a tracked background task. It refuses new work once shutdown has
+// begun, so WaitGroup.Add always happens before Wait.
+func (s *Services) Go(fn func()) bool {
+	if s == nil {
+		go fn()
+		return true
+	}
+	s.workMu.Lock()
+	if s.stopping {
+		s.workMu.Unlock()
+		return false
+	}
+	s.workWG.Add(1)
+	s.workMu.Unlock()
+	go func() {
+		defer s.workWG.Done()
+		fn()
+	}()
+	return true
+}
+
+// StopWork refuses new tasks and waits up to timeout for running ones.
+func (s *Services) StopWork(timeout time.Duration) {
+	if s == nil {
+		return
+	}
+	s.workMu.Lock()
+	s.stopping = true
+	s.workMu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		s.workWG.Wait()
+		close(done)
+	}()
+	if timeout <= 0 {
+		<-done
+		return
+	}
+	select {
+	case <-done:
+	case <-time.After(timeout):
 	}
 }

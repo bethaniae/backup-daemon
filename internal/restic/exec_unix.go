@@ -20,3 +20,9 @@ func configureProcess(cmd *exec.Cmd) {
 	}
 	cmd.WaitDelay = cancelWaitDelay
 }
+
+// attachProcess has nothing to do on Unix: the process group created by
+// configureProcess tracks all descendants, including ssh children.
+func attachProcess(*exec.Cmd) {}
+
+func cleanupCommand(*exec.Cmd) {}

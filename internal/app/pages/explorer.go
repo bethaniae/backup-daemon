@@ -2,6 +2,7 @@ package pages
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -51,17 +52,19 @@ type ExplorerPage struct {
 	snapOK    bool
 	snapGen   int
 
-	tree        map[string]map[string]explorerItem
-	rootName    string
-	cwd         string
-	fileSel     *ui.Signal[string]
+	tree          map[string]map[string]explorerItem
+	rootName      string
+	cwd           string
+	fileSel       *ui.Signal[string]
 	entriesFor    string
 	entriesLoad   bool
 	entriesGen    int
 	entriesCancel context.CancelFunc
 
-	downloading bool
-	status      *ui.Signal[string]
+	downloading    bool
+	downloadCancel context.CancelFunc
+	downloadGen    int
+	status         *ui.Signal[string]
 }
 
 func NewExplorerPage(svc *lib.Services, defaultSource func(config.Config) string) *ExplorerPage {
@@ -106,6 +109,10 @@ func (p *ExplorerPage) View(cfg config.Config) {
 				components.RepoSelect(p.repoID, repos).Style(styles.RepoNarrow)
 
 				p.snapshotPicker()
+
+				ui.Show(func() bool { return p.downloadCancel != nil }, func() {
+					ui.Button("Cancel").OnClick(p.cancelDownload)
+				})
 
 				ui.Button("Refresh").
 					Disabled(func() bool { return p.snapLoad || p.entriesLoad || p.downloading }).
@@ -225,8 +232,8 @@ func (p *ExplorerPage) loadSnapshots(repoID string) {
 	p.status.Set("Loading backups…")
 	p.bump()
 
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	p.svc.Go(func() {
+		ctx, cancel := context.WithTimeout(p.svc.Context(), 60*time.Second)
 		defer cancel()
 		var snaps []restic.Snapshot
 		var err error
@@ -282,7 +289,7 @@ func (p *ExplorerPage) loadSnapshots(repoID string) {
 			p.bump()
 			p.loadEntries(p.svc.Config())
 		})
-	}()
+	})
 }
 
 func (p *ExplorerPage) loadEntries(cfg config.Config) {
@@ -301,12 +308,12 @@ func (p *ExplorerPage) loadEntries(cfg config.Config) {
 	p.entriesFor = snapshotID
 	p.entriesGen++
 	gen := p.entriesGen
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(p.svc.Context(), 90*time.Second)
 	p.entriesCancel = cancel
 	p.status.Set("Loading files…")
 	p.bump()
 
-	go func() {
+	p.svc.Go(func() {
 		defer cancel()
 		var nodes []restic.Node
 		var err error
@@ -341,7 +348,7 @@ func (p *ExplorerPage) loadEntries(cfg config.Config) {
 			p.status.Set("Loaded.")
 			p.bump()
 		})
-	}()
+	})
 }
 
 func (p *ExplorerPage) hasSnapshot(id string) bool {
@@ -431,32 +438,50 @@ func (p *ExplorerPage) download(item explorerItem) {
 
 	repoCopy := *repo
 	snapshotID := p.snapID.Peek()
+	ctx, cancel := context.WithTimeout(p.svc.Context(), 10*time.Minute)
+	p.downloadGen++
+	gen := p.downloadGen
 	p.downloading = true
+	p.downloadCancel = cancel
 	p.status.Set("Choose where to save " + item.name + "…")
 	p.bump()
 
-	go func() {
-		target, err := p.svc.Host.ChooseSave("Save "+item.name, initial)
-		if err != nil {
+	p.svc.Go(func() {
+		defer cancel()
+		finish := func(status string, clearStatus bool) {
 			p.svc.Host.Update(func() {
+				if gen != p.downloadGen {
+					return
+				}
 				p.downloading = false
-				p.status.Set("Could not open the save dialog: " + err.Error())
+				p.downloadCancel = nil
+				if clearStatus {
+					p.status.Set("")
+				} else {
+					p.status.Set(status)
+				}
 				p.bump()
 			})
+		}
+		target, err := p.svc.Host.ChooseSave("Save "+item.name, initial)
+		if err != nil {
+			finish("Could not open the save dialog: "+err.Error(), false)
 			return
 		}
 		if target == "" {
-			p.svc.Host.Update(func() {
-				p.downloading = false
-				p.status.Set("")
-				p.bump()
-			})
+			finish("", true)
+			return
+		}
+		if ctx.Err() != nil {
+			finish("Download cancelled.", false)
 			return
 		}
 
-		p.svc.Host.Update(func() { p.status.Set("Downloading " + item.name + "…") })
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-		defer cancel()
+		p.svc.Host.Update(func() {
+			if gen == p.downloadGen {
+				p.status.Set("Downloading " + item.name + "…")
+			}
+		})
 
 		resolved, rerr := p.svc.Resolver.Resolve(repoCopy)
 		derr := rerr
@@ -465,17 +490,25 @@ func (p *ExplorerPage) download(item explorerItem) {
 				return p.svc.Restic.Dump(ctx, resolved, snapshotID, item.snapshotPath, w)
 			})
 		}
-		p.svc.Host.Update(func() {
-			p.downloading = false
-			if derr != nil {
-				p.status.Set("Download failed: " + derr.Error())
-				p.bump()
-				return
+		if derr != nil {
+			if errors.Is(derr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+				finish("Download cancelled.", false)
+			} else {
+				finish("Download failed: "+derr.Error(), false)
 			}
-			p.status.Set("Saved to " + target)
-			p.bump()
-		})
-	}()
+			return
+		}
+		finish("Saved to "+target, false)
+	})
+}
+
+func (p *ExplorerPage) cancelDownload() {
+	if p.downloadCancel == nil {
+		return
+	}
+	p.downloadCancel()
+	p.status.Set("Cancelling download…")
+	p.bump()
 }
 
 type tempFile interface {

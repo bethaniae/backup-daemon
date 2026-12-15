@@ -144,7 +144,7 @@ func (p *SourcesPage) beginOp(timeout time.Duration) (context.Context, int, int,
 	p.opSeq++
 	seq := p.opSeq
 	gen := p.editorGen
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(p.svc.Context(), timeout)
 	p.opCancel = cancel
 	return ctx, seq, gen, cancel
 }

@@ -189,8 +189,8 @@ func (p *SettingsPage) Ensure(cfg config.Config) {
 func (p *SettingsPage) loadResticVersion() {
 	e := &p.editor
 	path := e.ResticPath.Get()
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	p.svc.Go(func() {
+		ctx, cancel := context.WithTimeout(p.svc.Context(), 20*time.Second)
 		defer cancel()
 		svc := restic.New(path, p.svc.Paths.ResticCache)
 		version, err := svc.Version(ctx)
@@ -201,7 +201,7 @@ func (p *SettingsPage) loadResticVersion() {
 				e.ResticVersion.Set(version)
 			}
 		})
-	}()
+	})
 }
 
 func (p *SettingsPage) testResticPath() {

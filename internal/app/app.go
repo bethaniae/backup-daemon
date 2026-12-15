@@ -4,6 +4,7 @@ package app
 import (
 	"context"
 	"log/slog"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -30,6 +31,8 @@ type App struct {
 	trayPause *mygo.MenuItem
 
 	quitting bool
+	ctx      context.Context
+	cancel   context.CancelFunc
 
 	// The shell's retained state. Views bind to these signals; handlers and
 	// scheduler events change them, and only what reads them updates.
@@ -120,18 +123,34 @@ func (a *App) initUI() {
 	a.status = ui.NewSignalFunc(a.Status.Snapshot(), nil)
 	a.paused = ui.NewSignal(false)
 	a.configRev = ui.NewSignal(0)
+	a.ctx, a.cancel = context.WithCancel(context.Background())
+	if a.Services != nil {
+		a.Services.Ctx = a.ctx
+	}
+}
+
+func (a *App) context() context.Context {
+	if a.ctx != nil {
+		return a.ctx
+	}
+	return context.Background()
 }
 
 // Start begins background work. Call after the window and tray exist.
 func (a *App) Start() {
-	a.Sched.Start(context.Background())
+	a.Sched.Start(a.context())
 	a.syncAutostart()
-	go a.checkRestic()
+	a.Services.Go(a.checkRestic)
 }
 
-// Stop shuts down the scheduler and its restic subprocesses.
+// Stop cancels page work and shuts down the scheduler and its restic
+// subprocesses before the process exits.
 func (a *App) Stop() {
+	if a.cancel != nil {
+		a.cancel()
+	}
 	a.Sched.Stop()
+	a.Services.StopWork(5 * time.Second)
 }
 
 // Paths expose the app-data locations (used by main's logging).
@@ -208,7 +227,7 @@ func trayToolTip(state lib.RuntimeState) string {
 // --- restic plumbing -----------------------------------------------------
 
 func (a *App) checkRestic() {
-	version, err := a.Restic.Version(context.Background())
+	version, err := a.Restic.Version(a.context())
 	a.Status.ResticChecked(version, err)
 	a.publishStatus()
 }
