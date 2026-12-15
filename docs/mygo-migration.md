@@ -593,7 +593,8 @@ Current schema (PascalCase, `System.Text.Json` defaults):
       "Enabled": true,
       "ScheduleTime": "08:30:00",
       "LastRunUtc": null,
-      "LastSuccessUtc": null
+      "LastSuccessUtc": null,
+      "LastScheduledDate": ""
     }
   ],
   "Settings": {
@@ -767,18 +768,27 @@ Fix while porting:
 
 ### 7.3 Scheduler
 
-Preserve the current semantics:
+Preserve the current semantics, with one intentional correction:
 
 - Tick every 60 seconds, plus one immediate tick at startup.
 - For each enabled job:
   - `scheduledToday = today + ScheduleTime`.
-  - Skip if `LastRunUtc` is today in local time.
+  - Skip if `LastScheduledDate` equals today's local `YYYY-MM-DD` slot.
   - Run if `now >= scheduledToday`.
 - Per-job lock: skip if already running.
-- Manual runs ignore the schedule but respect the lock.
+- Manual runs ignore the schedule but respect the lock. They update
+  `LastRunUtc`/`LastSuccessUtc` for history but never set
+  `LastScheduledDate`, so a manual sync before the scheduled time does not
+  suppress that day's scheduled run.
+- A scheduled run records the slot date it was launched for, not its finish
+  date, so a run that finishes after midnight does not skip the next day.
 - Pause stops scheduled runs only.
+- Failed or cancelled scheduled runs (including app shutdown) do not consume
+  the slot. Failed scheduled runs are retried on later ticks until they
+  succeed or the day ends.
 - On finish:
   - Update `LastRunUtc`, and `LastSuccessUtc` on success.
+  - On successful scheduled finish, set `LastScheduledDate` to the launched slot.
   - Save config.
   - Emit a run-log entry.
   - Show a notification if enabled.

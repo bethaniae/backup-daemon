@@ -31,6 +31,10 @@ type Job struct {
 	ScheduleTime   DayTime    `json:"ScheduleTime"`
 	LastRunUTC     *Timestamp `json:"LastRunUtc"`
 	LastSuccessUTC *Timestamp `json:"LastSuccessUtc"`
+	// LastScheduledDate is the local YYYY-MM-DD slot of the last successful
+	// scheduled run. Manual runs do not touch it, and failed or cancelled
+	// runs leave the slot open for a later tick.
+	LastScheduledDate string `json:"LastScheduledDate,omitempty"`
 }
 
 // Settings are app-wide options.

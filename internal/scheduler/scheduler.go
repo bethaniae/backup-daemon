@@ -195,7 +195,7 @@ func (s *Scheduler) RunNow(jobID string) bool {
 	if job == nil {
 		return false
 	}
-	return s.launch(*job, true)
+	return s.launch(*job, true, "")
 }
 
 // tick runs the schedule for the current local time.
@@ -205,6 +205,7 @@ func (s *Scheduler) tick(now time.Time) {
 	}
 	local := now.In(time.Local)
 	cfg := s.store.Snapshot()
+	slotDate := local.Format("2006-01-02")
 	for _, job := range cfg.Jobs {
 		if !job.Enabled {
 			continue
@@ -213,22 +214,21 @@ func (s *Scheduler) tick(now time.Time) {
 		if local.Before(scheduled) {
 			continue
 		}
-		if ranToday(job, local) {
+		if ranScheduledSlot(job, slotDate) {
 			continue
 		}
-		s.launch(job, false)
+		s.launch(job, false, slotDate)
 	}
 }
 
-func ranToday(job config.Job, localNow time.Time) bool {
-	if job.LastRunUTC == nil {
-		return false
-	}
-	last := job.LastRunUTC.Time.In(time.Local)
-	return last.Year() == localNow.Year() && last.YearDay() == localNow.YearDay()
+// ranScheduledSlot reports whether the job's scheduled slot for slotDate
+// (local YYYY-MM-DD) already completed successfully. Manual runs and
+// unfinished/failed/cancelled scheduled runs do not consume the slot.
+func ranScheduledSlot(job config.Job, slotDate string) bool {
+	return job.LastScheduledDate != "" && job.LastScheduledDate == slotDate
 }
 
-func (s *Scheduler) launch(job config.Job, manual bool) bool {
+func (s *Scheduler) launch(job config.Job, manual bool, slotDate string) bool {
 	s.mu.Lock()
 	if s.running[job.ID] {
 		s.mu.Unlock()
@@ -243,7 +243,7 @@ func (s *Scheduler) launch(job config.Job, manual bool) bool {
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		s.run(job, manual)
+		s.run(job, manual, slotDate)
 		s.mu.Lock()
 		delete(s.running, job.ID)
 		s.mu.Unlock()
@@ -254,7 +254,7 @@ func (s *Scheduler) launch(job config.Job, manual bool) bool {
 	return true
 }
 
-func (s *Scheduler) run(job config.Job, manual bool) {
+func (s *Scheduler) run(job config.Job, manual bool, slotDate string) {
 	started := s.now()
 	cfg := s.store.Snapshot()
 	repoCfg := cfg.FindRepository(job.RepositoryID)
@@ -281,6 +281,12 @@ func (s *Scheduler) run(job config.Job, manual bool) {
 			if success {
 				t := finishedTS
 				j.LastSuccessUTC = &t
+				// Key the consumed slot by the date it was scheduled for,
+				// not by when the run finished, so a run crossing midnight
+				// does not skip the next day's slot.
+				if !manual && slotDate != "" {
+					j.LastScheduledDate = slotDate
+				}
 			}
 			return nil
 		})
@@ -347,6 +353,12 @@ func (s *Scheduler) run(job config.Job, manual bool) {
 			detail = "Backup cancelled."
 		}
 		finish(false, detail, result.BytesAdded)
+		return
+	}
+	if s.ctx.Err() != nil {
+		// Cancelled during shutdown: never treat a late result as a
+		// successful scheduled completion for the slot.
+		finish(false, "Backup cancelled.", result.BytesAdded)
 		return
 	}
 	finish(true, "Backup completed.", result.BytesAdded)

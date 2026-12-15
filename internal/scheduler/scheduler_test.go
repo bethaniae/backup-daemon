@@ -34,15 +34,25 @@ type fakeRunner struct {
 	release chan struct{}
 	result  restic.BackupResult
 	err     error
+	fn      func(call int32) (restic.BackupResult, error)
 }
 
 func (r *fakeRunner) Backup(ctx context.Context, repo restic.Repository, job restic.BackupJob, progress func(restic.Progress)) (restic.BackupResult, error) {
-	r.calls.Add(1)
+	call := r.calls.Add(1)
 	if r.started != nil {
 		r.started <- struct{}{}
 	}
 	if r.release != nil {
-		<-r.release
+		select {
+		case <-r.release:
+		case <-ctx.Done():
+			return restic.BackupResult{}, ctx.Err()
+		}
+	} else if ctx.Err() != nil {
+		return restic.BackupResult{}, ctx.Err()
+	}
+	if r.fn != nil {
+		return r.fn(call)
 	}
 	return r.result, r.err
 }
@@ -140,12 +150,13 @@ func TestTickSkipsAlreadyRanToday(t *testing.T) {
 	cfg := baseConfig()
 	last := config.NewTimestamp(time.Date(2025, 1, 2, 7, 0, 0, 0, time.Local).UTC())
 	cfg.Jobs[0].LastRunUTC = &last
+	cfg.Jobs[0].LastScheduledDate = "2025-01-02"
 	runner := &fakeRunner{}
 	s, _ := newTestScheduler(cfg, runner, &fakeNotifier{})
 	s.tick(time.Date(2025, 1, 2, 12, 0, 0, 0, time.Local))
 	time.Sleep(30 * time.Millisecond)
 	if n := runner.calls.Load(); n != 0 {
-		t.Fatalf("job ran despite LastRunUtc today: %d", n)
+		t.Fatalf("job ran despite completed scheduled slot today: %d", n)
 	}
 }
 
@@ -251,6 +262,235 @@ func TestFailureUpdatesLastRunButNotLastSuccess(t *testing.T) {
 		t.Fatalf("notification = %q error=%v", title, isErr)
 	}
 	s.Stop()
+}
+
+type fakeClock struct {
+	mu sync.Mutex
+	t  time.Time
+}
+
+func (c *fakeClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.t
+}
+
+func (c *fakeClock) Set(t time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = t
+}
+
+func newSchedulerWithStore(store *fakeStore, runner *fakeRunner, notifier *fakeNotifier, now func() time.Time) *Scheduler {
+	return New(Options{
+		Store: store, Runner: runner, Notifier: notifier,
+		Resolver: func(r config.Repository) (restic.Repository, error) {
+			return restic.Repository{Location: r.Location, Password: r.Password, LocalPath: r.LocalPath}, nil
+		},
+		Now: now,
+	})
+}
+
+func newClockScheduler(cfg config.Config, runner *fakeRunner, notifier *fakeNotifier, clock *fakeClock) (*Scheduler, *fakeStore) {
+	store := &fakeStore{cfg: cfg}
+	return newSchedulerWithStore(store, runner, notifier, clock.Now), store
+}
+
+func waitConfig(t *testing.T, store *fakeStore, cond func(config.Config) bool) config.Config {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		cfg := store.Snapshot()
+		if cond(cfg) {
+			return cfg
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("condition not met; config = %+v", cfg.Jobs)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func waitIdle(t *testing.T, s *Scheduler, jobID string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for s.IsRunning(jobID) {
+		if time.Now().After(deadline) {
+			t.Fatal("job did not become idle")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestManualRunDoesNotSuppressScheduledSlot(t *testing.T) {
+	clock := &fakeClock{t: time.Date(2025, 1, 2, 8, 0, 0, 0, time.Local)}
+	runner := &fakeRunner{}
+	s, store := newClockScheduler(baseConfig(), runner, &fakeNotifier{}, clock)
+	if !s.RunNow("job") {
+		t.Fatal("manual run did not start")
+	}
+	cfg := waitConfig(t, store, func(c config.Config) bool {
+		return c.Jobs[0].LastRunUTC != nil && c.Jobs[0].LastSuccessUTC != nil
+	})
+	waitIdle(t, s, "job")
+	if cfg.Jobs[0].LastScheduledDate != "" {
+		t.Fatalf("manual run consumed scheduled slot: %q", cfg.Jobs[0].LastScheduledDate)
+	}
+
+	clock.Set(time.Date(2025, 1, 2, 8, 31, 0, 0, time.Local))
+	s.tick(clock.Now())
+	cfg = waitConfig(t, store, func(c config.Config) bool {
+		return c.Jobs[0].LastScheduledDate == "2025-01-02"
+	})
+	waitIdle(t, s, "job")
+	if got := runner.calls.Load(); got != 2 {
+		t.Fatalf("calls = %d, want manual + scheduled", got)
+	}
+	s.Stop()
+}
+
+func TestScheduledFailureRetriesOnNextTick(t *testing.T) {
+	clock := &fakeClock{t: time.Date(2025, 1, 2, 8, 31, 0, 0, time.Local)}
+	runner := &fakeRunner{fn: func(call int32) (restic.BackupResult, error) {
+		if call == 1 {
+			return restic.BackupResult{}, errTest
+		}
+		return restic.BackupResult{BytesAdded: 1}, nil
+	}}
+	s, store := newClockScheduler(baseConfig(), runner, &fakeNotifier{}, clock)
+	s.tick(clock.Now())
+	cfg := waitConfig(t, store, func(c config.Config) bool {
+		return c.Jobs[0].LastRunUTC != nil
+	})
+	waitIdle(t, s, "job")
+	if cfg.Jobs[0].LastSuccessUTC != nil {
+		t.Fatal("failed scheduled run set LastSuccessUtc")
+	}
+	if cfg.Jobs[0].LastScheduledDate != "" {
+		t.Fatalf("failed run consumed slot: %q", cfg.Jobs[0].LastScheduledDate)
+	}
+
+	clock.Set(time.Date(2025, 1, 2, 8, 32, 0, 0, time.Local))
+	s.tick(clock.Now())
+	cfg = waitConfig(t, store, func(c config.Config) bool {
+		return c.Jobs[0].LastSuccessUTC != nil
+	})
+	waitIdle(t, s, "job")
+	if cfg.Jobs[0].LastScheduledDate != "2025-01-02" {
+		t.Errorf("LastScheduledDate = %q, want 2025-01-02", cfg.Jobs[0].LastScheduledDate)
+	}
+	if got := runner.calls.Load(); got != 2 {
+		t.Errorf("calls = %d, want retry after failure", got)
+	}
+	s.Stop()
+}
+
+func TestScheduledRunCrossingMidnightKeepsNextDaySlot(t *testing.T) {
+	cfg := baseConfig()
+	cfg.Jobs[0].ScheduleTime = config.NewDayTime(23, 59)
+	clock := &fakeClock{t: time.Date(2025, 1, 2, 23, 59, 0, 0, time.Local)}
+	runner := &fakeRunner{started: make(chan struct{}, 2), release: make(chan struct{})}
+	s, store := newClockScheduler(cfg, runner, &fakeNotifier{}, clock)
+	s.tick(clock.Now())
+	select {
+	case <-runner.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("scheduled run did not start")
+	}
+
+	clock.Set(time.Date(2025, 1, 3, 0, 5, 0, 0, time.Local))
+	close(runner.release)
+	done := waitConfig(t, store, func(c config.Config) bool {
+		return c.Jobs[0].LastSuccessUTC != nil
+	})
+	waitIdle(t, s, "job")
+	if done.Jobs[0].LastScheduledDate != "2025-01-02" {
+		t.Fatalf("LastScheduledDate = %q, want launch slot 2025-01-02", done.Jobs[0].LastScheduledDate)
+	}
+	if got := done.Jobs[0].LastRunUTC.Time.In(time.Local); got.Day() != 3 || got.Hour() != 0 || got.Minute() != 5 {
+		t.Errorf("LastRunUtc = %v, want finish time Jan 3 00:05", got)
+	}
+
+	// The next day's slot is still due after the late finish.
+	clock.Set(time.Date(2025, 1, 3, 23, 59, 0, 0, time.Local))
+	s.tick(clock.Now())
+	done = waitConfig(t, store, func(c config.Config) bool {
+		return c.Jobs[0].LastScheduledDate == "2025-01-03"
+	})
+	waitIdle(t, s, "job")
+	if got := runner.calls.Load(); got != 2 {
+		t.Fatalf("calls = %d, want next day's run", got)
+	}
+	s.Stop()
+}
+
+func TestCancelledScheduledRunDoesNotConsumeSlot(t *testing.T) {
+	cfg := baseConfig()
+	clock := &fakeClock{t: time.Date(2025, 1, 2, 8, 31, 0, 0, time.Local)}
+	runner := &fakeRunner{started: make(chan struct{}, 1), release: make(chan struct{})}
+	store := &fakeStore{cfg: cfg}
+	s := newSchedulerWithStore(store, runner, &fakeNotifier{}, clock.Now)
+	ctx, cancel := context.WithCancel(context.Background())
+	s.Start(ctx)
+	select {
+	case <-runner.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("scheduled run did not start")
+	}
+	cancel()
+	s.Stop()
+
+	done := store.Snapshot()
+	if done.Jobs[0].LastScheduledDate != "" {
+		t.Fatalf("cancelled run consumed slot: %q", done.Jobs[0].LastScheduledDate)
+	}
+	if done.Jobs[0].LastSuccessUTC != nil {
+		t.Fatal("cancelled run marked success")
+	}
+
+	// A restarted scheduler on the same day still runs the open slot.
+	runner2 := &fakeRunner{}
+	s2 := newSchedulerWithStore(store, runner2, &fakeNotifier{}, clock.Now)
+	clock.Set(time.Date(2025, 1, 2, 8, 45, 0, 0, time.Local))
+	s2.tick(clock.Now())
+	done = waitConfig(t, store, func(c config.Config) bool {
+		return c.Jobs[0].LastScheduledDate == "2025-01-02"
+	})
+	waitIdle(t, s2, "job")
+	if runner2.calls.Load() != 1 {
+		t.Fatalf("restarted scheduler calls = %d, want 1", runner2.calls.Load())
+	}
+	s2.Stop()
+}
+
+func TestRestartSkipsCompletedSlotSameDay(t *testing.T) {
+	cfg := baseConfig()
+	clock := &fakeClock{t: time.Date(2025, 1, 2, 8, 31, 0, 0, time.Local)}
+	runner := &fakeRunner{}
+	s, store := newClockScheduler(cfg, runner, &fakeNotifier{}, clock)
+	s.tick(clock.Now())
+	waitConfig(t, store, func(c config.Config) bool {
+		return c.Jobs[0].LastScheduledDate == "2025-01-02"
+	})
+	waitIdle(t, s, "job")
+	s.Stop()
+
+	runner2 := &fakeRunner{}
+	s2 := newSchedulerWithStore(store, runner2, &fakeNotifier{}, clock.Now)
+	clock.Set(time.Date(2025, 1, 2, 12, 0, 0, 0, time.Local))
+	s2.tick(clock.Now())
+	time.Sleep(50 * time.Millisecond)
+	if runner2.calls.Load() != 0 {
+		t.Fatalf("restart reran completed slot: %d calls", runner2.calls.Load())
+	}
+
+	clock.Set(time.Date(2025, 1, 3, 8, 31, 0, 0, time.Local))
+	s2.tick(clock.Now())
+	waitConfig(t, store, func(c config.Config) bool {
+		return c.Jobs[0].LastScheduledDate == "2025-01-03"
+	})
+	waitIdle(t, s2, "job")
+	s2.Stop()
 }
 
 type testError string
