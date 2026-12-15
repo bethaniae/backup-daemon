@@ -23,11 +23,12 @@ type DashboardStore struct {
 	Status *ui.Signal[lib.RuntimeState]
 	// Config returns the latest config snapshot; ConfigVersion wakes the
 	// views that read it after config.json changed.
-	Config        func() config.Config
-	ConfigVersion *ui.Signal[int]
-	SyncNow       func()
-	Navigate      func(path string)
-	Warnings      func() []string
+	Config          func() config.Config
+	ConfigVersion   *ui.Signal[int]
+	WarningsVersion *ui.Signal[int]
+	SyncNow         func()
+	Navigate        func(path string)
+	Warnings        func() []string
 }
 
 type DashboardPage struct {
@@ -40,6 +41,9 @@ func NewDashboardPage(store DashboardStore) *DashboardPage {
 	}
 	if store.ConfigVersion == nil {
 		store.ConfigVersion = ui.NewSignal(0)
+	}
+	if store.WarningsVersion == nil {
+		store.WarningsVersion = ui.NewSignal(0)
 	}
 	if store.Status == nil {
 		store.Status = ui.NewSignalFunc(lib.RuntimeState{}, nil)
@@ -160,6 +164,7 @@ func (p *DashboardPage) View() {
 			})
 
 			ui.Dynamic(func() {
+				p.store.WarningsVersion.Get()
 				for _, warning := range p.store.Warnings() {
 					components.ErrorText(warning)
 				}

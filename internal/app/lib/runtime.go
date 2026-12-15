@@ -27,6 +27,7 @@ type AppRuntime struct {
 	running        map[string]*jobRun
 	runningOrder   []string
 	recent         []scheduler.RunEntry
+	history        *config.Store
 	resticMissing  bool
 	resticVersion  string
 	status         string
@@ -59,6 +60,84 @@ type RuntimeState struct {
 	ResticVersion  string
 	Status         string
 	KeyringWarning string
+}
+
+// AttachHistory restores recent activity from store and persists future
+// entries there so the dashboard history survives restarts.
+func (r *AppRuntime) AttachHistory(store *config.Store) {
+	if store == nil {
+		return
+	}
+	records := store.Snapshot().RecentRuns
+	loaded := make([]scheduler.RunEntry, 0, len(records))
+	for _, rec := range records {
+		loaded = append(loaded, scheduler.RunEntry{
+			TimestampUTC:   rec.TimestampUTC.Time,
+			JobID:          rec.JobID,
+			JobName:        rec.JobName,
+			RepositoryName: rec.RepositoryName,
+			Success:        rec.Success,
+			Detail:         rec.Detail,
+			Duration:       time.Duration(rec.DurationNS),
+			BytesAdded:     rec.BytesAdded,
+			Manual:         rec.Manual,
+		})
+	}
+	r.mu.Lock()
+	r.history = store
+	r.recent = append(loaded, r.recent...)
+	if len(r.recent) > 200 {
+		r.recent = r.recent[len(r.recent)-200:]
+	}
+	r.mu.Unlock()
+}
+
+func (r *AppRuntime) persistRecentLocked() (*config.Store, []scheduler.RunEntry) {
+	if r.history == nil {
+		return nil, nil
+	}
+	entries := append([]scheduler.RunEntry(nil), r.recent...)
+	return r.history, entries
+}
+
+func persistRecent(store *config.Store, entries []scheduler.RunEntry) {
+	if store == nil {
+		return
+	}
+	records := make([]config.RunRecord, len(entries))
+	for i, entry := range entries {
+		records[i] = config.RunRecord{
+			TimestampUTC:   config.NewTimestamp(entry.TimestampUTC),
+			JobID:          entry.JobID,
+			JobName:        entry.JobName,
+			RepositoryName: entry.RepositoryName,
+			Success:        entry.Success,
+			Detail:         entry.Detail,
+			DurationNS:     int64(entry.Duration),
+			BytesAdded:     entry.BytesAdded,
+			Manual:         entry.Manual,
+		}
+	}
+	_ = store.Update(func(c *config.Config) error {
+		c.RecentRuns = records
+		return nil
+	})
+}
+
+// RemoveJob drops history entries belonging to a deleted job and persists the
+// change, matching the Jobs page's delete confirmation.
+func (r *AppRuntime) RemoveJob(jobID string) {
+	r.mu.Lock()
+	kept := make([]scheduler.RunEntry, 0, len(r.recent))
+	for _, entry := range r.recent {
+		if entry.JobID != jobID {
+			kept = append(kept, entry)
+		}
+	}
+	r.recent = kept
+	store, entries := r.persistRecentLocked()
+	r.mu.Unlock()
+	persistRecent(store, entries)
 }
 
 // ResticProbe identifies one restic version probe. A probe result only
@@ -128,7 +207,9 @@ func (r *AppRuntime) Finished(entry scheduler.RunEntry) {
 	} else {
 		r.status = "Last backup failed: " + entry.Detail
 	}
+	store, entries := r.persistRecentLocked()
 	r.mu.Unlock()
+	persistRecent(store, entries)
 }
 
 // Idle records that a job is no longer running, leaving other jobs active.

@@ -29,16 +29,21 @@ func (s *fakeStore) Update(fn func(*config.Config) error) error {
 }
 
 type fakeRunner struct {
-	calls   atomic.Int32
-	started chan struct{}
-	release chan struct{}
-	result  restic.BackupResult
-	err     error
-	fn      func(call int32) (restic.BackupResult, error)
+	calls    atomic.Int32
+	started  chan struct{}
+	release  chan struct{}
+	result   restic.BackupResult
+	err      error
+	fn       func(call int32) (restic.BackupResult, error)
+	mu       sync.Mutex
+	lastRepo restic.Repository
 }
 
 func (r *fakeRunner) Backup(ctx context.Context, repo restic.Repository, job restic.BackupJob, progress func(restic.Progress)) (restic.BackupResult, error) {
 	call := r.calls.Add(1)
+	r.mu.Lock()
+	r.lastRepo = repo
+	r.mu.Unlock()
 	if r.started != nil {
 		r.started <- struct{}{}
 	}
@@ -132,6 +137,37 @@ func TestTickRunsWhenDue(t *testing.T) {
 	title, _, isErr := notifier.last()
 	if title != "Scheduled backup complete" || isErr {
 		t.Fatalf("notification = %q, error=%v", title, isErr)
+	}
+	s.Stop()
+}
+
+func TestFallbackWithoutResolverKeepsRESTPassword(t *testing.T) {
+	cfg := baseConfig()
+	cfg.Repositories[0].RestUsername = "alice"
+	cfg.Repositories[0].RestPassword = "restpw"
+	store := &fakeStore{cfg: cfg}
+	runner := &fakeRunner{}
+	notifier := &fakeNotifier{}
+	s := New(Options{Store: store, Runner: runner, Notifier: notifier, Resolver: nil})
+	if !s.RunNow("job") {
+		t.Fatal("manual run did not start")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		title, _, _ := notifier.last()
+		if title != "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("run did not finish")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	runner.mu.Lock()
+	repo := runner.lastRepo
+	runner.mu.Unlock()
+	if repo.RESTUsername != "alice" || repo.RESTPassword != "restpw" {
+		t.Fatalf("fallback repo = %+v, want RESTUsername/RESTPassword preserved", repo)
 	}
 	s.Stop()
 }

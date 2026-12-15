@@ -6,6 +6,32 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+func TestRootPauseControlInWindow(t *testing.T) {
+	a := testApp(t)
+	tt := ui.NewTester(a.rootView, 900, 600)
+	assertViewClean(t, tt)
+	if err := tt.Click("Pause schedule"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !a.Sched.Paused() || !a.paused.Get() {
+		t.Fatalf("scheduler not paused: sched=%v signal=%v", a.Sched.Paused(), a.paused.Get())
+	}
+	if !tt.HasText("Resume schedule") || !tt.HasText("Schedule paused") {
+		t.Errorf("paused controls not shown: %q", tt.Texts())
+	}
+	if !a.Store.Snapshot().Settings.SchedulePaused {
+		t.Error("pause state was not persisted")
+	}
+	if err := tt.Click("Resume schedule"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if a.Sched.Paused() || a.Store.Snapshot().Settings.SchedulePaused {
+		t.Error("pause state not cleared")
+	}
+}
+
 func TestRootRendersAllNavItems(t *testing.T) {
 	a := testApp(t)
 	tt := ui.NewTester(a.rootView, 900, 600)

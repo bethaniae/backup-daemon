@@ -24,8 +24,18 @@ func (a *App) rootView() {
 			ui.Spacer()
 			ui.Show(func() bool { return a.paused.Get() }, func() {
 				ui.Text("Schedule paused").Style(styles.AppMeta)
+				ui.Button("Resume schedule").OnClick(func() {
+					if a.Sched != nil {
+						a.togglePause()
+					}
+				})
 			}, func() {
 				ui.Text("Schedule active").Style(styles.AppMeta)
+				ui.Button("Pause schedule").OnClick(func() {
+					if a.Sched != nil {
+						a.togglePause()
+					}
+				})
 			})
 			ui.Show(func() bool { return a.status.Get().Backing }, func() {
 				ui.Text("Backing up…").Style(styles.AppBusy)

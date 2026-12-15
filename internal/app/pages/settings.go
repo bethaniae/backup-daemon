@@ -152,6 +152,11 @@ func (p *SettingsPage) View(cfg config.Config) {
 						for _, warning := range p.svc.Store.Warnings() {
 							components.ErrorText(warning)
 						}
+						if p.svc.Status != nil {
+							if warning := p.svc.Status.Snapshot().KeyringWarning; warning != "" {
+								components.ErrorText("Credential store warning: " + warning)
+							}
+						}
 						if p.svc.Store.HasLegacyBackup() {
 							ui.Row().Style(styles.ControlRow).Children(func() {
 								components.Muted("config.pre-go.json may still contain plaintext passwords from the previous app.")

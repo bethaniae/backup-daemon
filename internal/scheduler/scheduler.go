@@ -415,8 +415,8 @@ func (s *Scheduler) run(ctx context.Context, job config.Job, manual bool, slotDa
 	} else {
 		repo = restic.Repository{
 			Location: repoCfg.Location, Password: repoCfg.Password,
-			RESTUsername: repoCfg.RestUsername, CACertPath: repoCfg.CACertPath,
-			LocalPath: repoCfg.LocalPath,
+			RESTUsername: repoCfg.RestUsername, RESTPassword: repoCfg.RestPassword,
+			CACertPath: repoCfg.CACertPath, LocalPath: repoCfg.LocalPath,
 		}
 	}
 

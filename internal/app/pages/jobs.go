@@ -241,6 +241,9 @@ func (p *JobsPage) DeleteJob() {
 		e.Status.Set("Delete failed: " + err.Error())
 		return
 	}
+	if p.svc.Status != nil {
+		p.svc.Status.RemoveJob(id)
+	}
 	p.jobEditor = newJobEditor()
 	p.jobSel.Set("")
 	p.svc.ConfigChanged()

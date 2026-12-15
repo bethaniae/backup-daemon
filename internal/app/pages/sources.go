@@ -536,6 +536,12 @@ func (p *SourcesPage) DeleteRepo() {
 		return
 	}
 	id := e.ID
+	var removedJobs []string
+	for _, j := range p.svc.Config().Jobs {
+		if j.RepositoryID == id {
+			removedJobs = append(removedJobs, j.ID)
+		}
+	}
 	err := p.svc.Store.Update(func(c *config.Config) error {
 		kept := c.Repositories[:0]
 		for _, r := range c.Repositories {
@@ -556,6 +562,11 @@ func (p *SourcesPage) DeleteRepo() {
 	if err != nil {
 		e.Status.Set("Delete failed: " + err.Error())
 		return
+	}
+	if p.svc.Status != nil {
+		for _, jobID := range removedJobs {
+			p.svc.Status.RemoveJob(jobID)
+		}
 	}
 	_ = p.svc.Secrets.Delete(config.RepoPasswordKey(id))
 	_ = p.svc.Secrets.Delete(config.RepoRESTPasswordKey(id))

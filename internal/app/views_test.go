@@ -28,6 +28,8 @@ func testApp(t *testing.T) *App {
 	if err != nil {
 		t.Fatal(err)
 	}
+	status := &lib.AppRuntime{}
+	status.AttachHistory(store)
 	a := &App{
 		Services: &lib.Services{
 			Store:   store,
@@ -35,18 +37,20 @@ func testApp(t *testing.T) *App {
 			Secrets: testSecrets{},
 			Paths:   store.Paths(),
 			Host:    &lib.UiHost{},
-			Status:  &lib.AppRuntime{},
+			Status:  status,
 		},
 	}
 	a.initUI()
 	a.Resolver = lib.NewRepositoryResolver(store, testSecrets{})
 	a.Sched = scheduler.New(scheduler.Options{Store: store})
 	a.dashboard = pages.NewDashboardPage(pages.DashboardStore{
-		Status:   a.status,
-		Config:   a.Config,
-		SyncNow:  a.syncNow,
-		Navigate: a.navigate,
-		Warnings: store.Warnings,
+		Status:          a.status,
+		Config:          a.Config,
+		ConfigVersion:   a.configRev,
+		WarningsVersion: a.configRev,
+		SyncNow:         a.syncNow,
+		Navigate:        a.navigate,
+		Warnings:        store.Warnings,
 	})
 	a.sources = pages.NewSourcesPage(a.Services)
 	a.jobs = pages.NewJobsPage(a.Services)
@@ -106,6 +110,33 @@ func TestDashboardRendersBackupState(t *testing.T) {
 	}
 	if !tt.HasText("4 / 10 files — report.pdf") {
 		t.Errorf("missing progress detail; texts: %q", tt.Texts())
+	}
+}
+
+func TestDashboardWarningsAreReactive(t *testing.T) {
+	a := testApp(t)
+	warnings := []string{"initial warning"}
+	warningsSig := ui.NewSignal(0)
+	dash := pages.NewDashboardPage(pages.DashboardStore{
+		Status:          a.status,
+		Config:          a.Config,
+		ConfigVersion:   a.configRev,
+		WarningsVersion: warningsSig,
+		Warnings:        func() []string { return warnings },
+	})
+	tt := ui.NewTester(func() { dash.View() }, 700, 500)
+	assertViewClean(t, tt)
+	if !tt.HasText("initial warning") {
+		t.Fatalf("initial warning missing: %q", tt.Texts())
+	}
+	warnings = []string{"updated warning"}
+	warningsSig.Update(func(v int) int { return v + 1 })
+	tt.Frame()
+	if !tt.HasText("updated warning") {
+		t.Errorf("updated warning not rendered: %q", tt.Texts())
+	}
+	if tt.HasText("initial warning") {
+		t.Errorf("stale warning remained: %q", tt.Texts())
 	}
 }
 

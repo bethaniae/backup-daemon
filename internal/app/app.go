@@ -78,10 +78,12 @@ func New(log *slog.Logger) (*App, error) {
 	svc := restic.New(cfg.Settings.ResticPath, store.Paths().ResticCache)
 	svc.SetStrictSFTPHostKeys(cfg.Settings.StrictSFTPHostKeys)
 
+	status := &lib.AppRuntime{}
+	status.AttachHistory(store)
 	a := &App{
 		Services: &lib.Services{
 			Store: store, Restic: svc, Secrets: secretStore, Log: log,
-			Paths: store.Paths(), Host: &lib.UiHost{}, Status: &lib.AppRuntime{},
+			Paths: store.Paths(), Host: &lib.UiHost{}, Status: status,
 		},
 	}
 	a.initUI()
@@ -99,14 +101,19 @@ func New(log *slog.Logger) (*App, error) {
 		},
 		Logger: log,
 	})
+	if cfg.Settings.SchedulePaused {
+		a.Sched.SetPaused(true)
+		a.paused.Set(true)
+	}
 
 	dashboardStore := pages.DashboardStore{
-		Status:        a.status,
-		Config:        a.Config,
-		ConfigVersion: a.configRev,
-		SyncNow:       a.syncNow,
-		Navigate:      a.navigate,
-		Warnings:      store.Warnings,
+		Status:          a.status,
+		Config:          a.Config,
+		ConfigVersion:   a.configRev,
+		WarningsVersion: a.configRev,
+		SyncNow:         a.syncNow,
+		Navigate:        a.navigate,
+		Warnings:        store.Warnings,
 	}
 	a.dashboard = pages.NewDashboardPage(dashboardStore)
 	a.sources = pages.NewSourcesPage(a.Services)
@@ -282,9 +289,15 @@ func trayToolTip(state lib.RuntimeState) string {
 
 // --- restic plumbing -----------------------------------------------------
 
+// resticVersionTimeout bounds the startup/Settings re-probe so a hung restic
+// binary cannot leave the status unchecked forever. Tests may shorten it.
+var resticVersionTimeout = 5 * time.Second
+
 func (a *App) checkRestic() {
 	probe := a.Status.BeginResticProbe()
-	version, err := a.Restic.Version(a.context())
+	ctx, cancel := context.WithTimeout(a.context(), resticVersionTimeout)
+	defer cancel()
+	version, err := a.Restic.Version(ctx)
 	a.Status.ResticChecked(probe, version, err)
 	a.publishStatus()
 }
@@ -347,6 +360,14 @@ func (a *App) openView(view string) {
 
 func (a *App) togglePause() {
 	paused := a.Sched.TogglePause()
+	if a.Store != nil {
+		if err := a.Store.Update(func(c *config.Config) error {
+			c.Settings.SchedulePaused = paused
+			return nil
+		}); err != nil && a.Log != nil {
+			a.Log.Warn("persist schedule pause state", "paused", paused, "error", err)
+		}
+	}
 	a.paused.Set(paused)
 	if a.trayPause != nil {
 		if paused {
@@ -355,7 +376,7 @@ func (a *App) togglePause() {
 			a.trayPause.SetLabel("Pause schedule")
 		}
 	}
-	if paused {
+	if paused && a.Notifier != nil {
 		a.Notifier.Show("Schedule paused", "Scheduled backups will not run until you resume.", false)
 	}
 }

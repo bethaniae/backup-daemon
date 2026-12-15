@@ -135,6 +135,54 @@ func TestRuntimeHandlesConcurrentStartProgressFinish(t *testing.T) {
 	}
 }
 
+func TestRuntimePersistsRecentRunsAndRemovesDeletedJob(t *testing.T) {
+	dir := t.TempDir()
+	store, err := config.Open(dir, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &AppRuntime{}
+	r.AttachHistory(store)
+	ts := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	r.Finished(scheduler.RunEntry{
+		TimestampUTC: ts, JobID: "j1", JobName: "One", RepositoryName: "Repo",
+		Success: true, Detail: "Backup completed.", Duration: 2 * time.Second, BytesAdded: 42, Manual: true,
+	})
+	r.Finished(scheduler.RunEntry{
+		TimestampUTC: ts.Add(time.Minute), JobID: "j2", JobName: "Two", RepositoryName: "Repo",
+		Success: false, Detail: "failed",
+	})
+
+	reopened, err := config.Open(dir, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r2 := &AppRuntime{}
+	r2.AttachHistory(reopened)
+	recent := r2.Snapshot().Recent
+	if len(recent) != 2 {
+		t.Fatalf("recent after reopen = %d, want 2: %+v", len(recent), recent)
+	}
+	if recent[0].JobID != "j1" || recent[0].BytesAdded != 42 || !recent[0].Manual || recent[0].Duration != 2*time.Second {
+		t.Errorf("persisted entry lost fields: %+v", recent[0])
+	}
+
+	r2.RemoveJob("j1")
+	recent = r2.Snapshot().Recent
+	if len(recent) != 1 || recent[0].JobID != "j2" {
+		t.Fatalf("after RemoveJob(j1) = %+v", recent)
+	}
+	again, err := config.Open(dir, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r3 := &AppRuntime{}
+	r3.AttachHistory(again)
+	if got := r3.Snapshot().Recent; len(got) != 1 || got[0].JobID != "j2" {
+		t.Fatalf("job removal did not persist: %+v", got)
+	}
+}
+
 func TestRuntimeLateResticProbeDoesNotOverwriteBackupStatus(t *testing.T) {
 	r := &AppRuntime{}
 	oldProbe := r.BeginResticProbe()

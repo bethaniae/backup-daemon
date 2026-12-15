@@ -55,11 +55,25 @@ type Settings struct {
 	NotificationsEnabled bool    `json:"NotificationsEnabled"`
 	AutoAcceptNewHosts   bool    `json:"AutoAcceptNewHosts"`
 	StrictSFTPHostKeys   bool    `json:"StrictSftpHostKeys,omitempty"`
+	SchedulePaused       bool    `json:"SchedulePaused,omitempty"`
 	DownloadFolder       *string `json:"DownloadFolder"`
 	// RESTURL is a convenience prefix used when adding new sources.
 	RESTURL      string `json:"RestURL,omitempty"`
 	RestUsername string `json:"RestUsername,omitempty"`
 	CACertPath   string `json:"CACertPath,omitempty"`
+}
+
+// RunRecord is a persisted recent-activity entry shown on the dashboard.
+type RunRecord struct {
+	TimestampUTC   Timestamp `json:"TimestampUtc"`
+	JobID          string    `json:"JobId"`
+	JobName        string    `json:"JobName"`
+	RepositoryName string    `json:"RepositoryName"`
+	Success        bool      `json:"Success"`
+	Detail         string    `json:"Detail"`
+	DurationNS     int64     `json:"DurationNs"`
+	BytesAdded     int64     `json:"BytesAdded"`
+	Manual         bool      `json:"Manual"`
 }
 
 // Config is the whole config.json document.
@@ -68,6 +82,7 @@ type Config struct {
 	Jobs                []Job        `json:"Jobs"`
 	Settings            Settings     `json:"Settings"`
 	LastVersionCheckUTC *Timestamp   `json:"LastVersionCheckUtc"`
+	RecentRuns          []RunRecord  `json:"RecentRuns,omitempty"`
 
 	// loadWarnings holds non-fatal per-entity parse problems found while
 	// decoding this config; Open surfaces them as store warnings.
@@ -84,6 +99,7 @@ func (c *Config) UnmarshalJSON(b []byte) error {
 		Jobs                json.RawMessage `json:"Jobs"`
 		Settings            json.RawMessage `json:"Settings"`
 		LastVersionCheckUTC json.RawMessage `json:"LastVersionCheckUtc"`
+		RecentRuns          json.RawMessage `json:"RecentRuns"`
 	}
 	if err := json.Unmarshal(b, &raw); err != nil {
 		return err
@@ -141,6 +157,21 @@ func (c *Config) UnmarshalJSON(b []byte) error {
 			warnings = append(warnings, fmt.Sprintf("Ignored invalid LastVersionCheckUtc: %v", err))
 		} else {
 			out.LastVersionCheckUTC = &ts
+		}
+	}
+	if len(raw.RecentRuns) > 0 && string(raw.RecentRuns) != "null" {
+		var items []json.RawMessage
+		if err := json.Unmarshal(raw.RecentRuns, &items); err != nil {
+			warnings = append(warnings, fmt.Sprintf("Ignored invalid RecentRuns: %v", err))
+		} else {
+			for i, item := range items {
+				var rec RunRecord
+				if err := json.Unmarshal(item, &rec); err != nil {
+					warnings = append(warnings, fmt.Sprintf("Skipped invalid recent run #%d: %v", i+1, err))
+					continue
+				}
+				out.RecentRuns = append(out.RecentRuns, rec)
+			}
 		}
 	}
 	*c = out
@@ -372,5 +403,6 @@ func (c Config) Clone() Config {
 		t := *c.LastVersionCheckUTC
 		out.LastVersionCheckUTC = &t
 	}
+	out.RecentRuns = append([]RunRecord(nil), c.RecentRuns...)
 	return out
 }

@@ -154,6 +154,32 @@ func TestNormalizeLocation(t *testing.T) {
 	}
 }
 
+func TestCheckResticTimesOutHungBinary(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture")
+	}
+	dir := t.TempDir()
+	script := filepath.Join(dir, "restic")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nsleep 5\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := resticVersionTimeout
+	resticVersionTimeout = 100 * time.Millisecond
+	defer func() { resticVersionTimeout = old }()
+
+	a := testApp(t)
+	a.Restic = restic.New(script, dir)
+	start := time.Now()
+	a.checkRestic()
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("checkRestic blocked for %v", elapsed)
+	}
+	state := a.Status.Snapshot()
+	if !state.ResticMissing || !strings.Contains(state.Status, "restic not found") {
+		t.Fatalf("hung probe result = %+v", state)
+	}
+}
+
 func TestResticProberUpdatesRuntimeState(t *testing.T) {
 	a := testApp(t)
 	a.Restic = restic.New(filepath.Join(t.TempDir(), "missing-restic"), t.TempDir())
