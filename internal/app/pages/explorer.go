@@ -764,7 +764,15 @@ func ensureExplorerDirs(tree map[string]map[string]explorerItem, rel string) {
 }
 
 func explorerRoot(localPath string, snapshotPaths []string, nodes []restic.Node) string {
-	candidates := append([]string{localPath}, snapshotPaths...)
+	// The snapshot's recorded paths are the authoritative roots of what was
+	// backed up. The configured source folder can since have changed (for
+	// example to "/" or an ancestor), so only fall back to it when the
+	// snapshot has no recorded paths.
+	candidates := make([]string, 0, len(snapshotPaths)+1)
+	candidates = append(candidates, snapshotPaths...)
+	if strings.TrimSpace(localPath) != "" {
+		candidates = append(candidates, localPath)
+	}
 	for _, candidate := range candidates {
 		root := normalizeSnapshotPath(strings.TrimSpace(candidate))
 		if root == "" {

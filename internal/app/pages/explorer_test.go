@@ -51,6 +51,63 @@ func TestBuildExplorerTreeClampsSourceRoot(t *testing.T) {
 	}
 }
 
+func TestBuildExplorerTreeUsesSnapshotRootOverLocalPath(t *testing.T) {
+	for _, localPath := range []string{"/", "/home", "/home/olyxz"} {
+		tree, root := buildExplorerTree(explorerNodes(), localPath, []string{"/home/olyxz/Vault"}, "My Source")
+		if root != "Vault" {
+			t.Errorf("localPath %q: root name = %q, want Vault", localPath, root)
+		}
+		items := tree[""]
+		if len(items) != 2 {
+			t.Fatalf("localPath %q: root has %d items, want 2: %+v", localPath, len(items), items)
+		}
+		if _, ok := items["docs"]; !ok {
+			t.Errorf("localPath %q: missing docs folder: %+v", localPath, items)
+		}
+		if _, ok := items["notes.txt"]; !ok {
+			t.Errorf("localPath %q: missing notes.txt: %+v", localPath, items)
+		}
+		for _, ancestor := range []string{"home", "olyxz"} {
+			if _, ok := items[ancestor]; ok {
+				t.Errorf("localPath %q: ancestor %q should be clamped", localPath, ancestor)
+			}
+		}
+	}
+}
+
+func TestBuildExplorerTreeUsesSnapshotRootOverLocalPathWindows(t *testing.T) {
+	nodes := []restic.Node{
+		{Path: `C:\`, Type: "dir"},
+		{Path: `C:\Users`, Type: "dir"},
+		{Path: `C:\Users\me`, Type: "dir"},
+		{Path: `C:\Users\me\Vault`, Type: "dir"},
+		{Path: `C:\Users\me\Vault\docs`, Type: "dir"},
+		{Path: `C:\Users\me\Vault\docs\a.txt`, Type: "file", Size: 3},
+		{Path: `C:\Users\me\Vault\notes.txt`, Type: "file", Size: 2048},
+	}
+	for _, localPath := range []string{`C:\`, `C:\Users`, `c:\users\me`} {
+		tree, root := buildExplorerTree(nodes, localPath, []string{`C:\Users\me\Vault`}, "My Source")
+		if root != "Vault" {
+			t.Errorf("localPath %q: root name = %q, want Vault", localPath, root)
+		}
+		items := tree[""]
+		if len(items) != 2 {
+			t.Fatalf("localPath %q: root has %d items, want 2: %+v", localPath, len(items), items)
+		}
+		if _, ok := items["docs"]; !ok {
+			t.Errorf("localPath %q: missing docs folder: %+v", localPath, items)
+		}
+		if _, ok := items["notes.txt"]; !ok {
+			t.Errorf("localPath %q: missing notes.txt: %+v", localPath, items)
+		}
+		for _, ancestor := range []string{"Users", "me", "Vault"} {
+			if _, ok := items[ancestor]; ok {
+				t.Errorf("localPath %q: ancestor %q should be clamped", localPath, ancestor)
+			}
+		}
+	}
+}
+
 func TestExplorerRendersSnapshotFiles(t *testing.T) {
 	cfg := config.Config{
 		Repositories: []config.Repository{{
