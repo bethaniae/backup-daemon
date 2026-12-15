@@ -1,6 +1,8 @@
 package config
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -80,4 +82,35 @@ func ForDir(dir string) Paths {
 // corruptName names a config that could not be read.
 func corruptName(dir string, now time.Time) string {
 	return filepath.Join(dir, "config.corrupt-"+now.UTC().Format("20060102-150405")+".json")
+}
+
+// preserveCorruptCopy writes data to a new uniquely named corrupt copy. It
+// never overwrites an earlier copy, even when multiple failures happen in the
+// same second.
+func preserveCorruptCopy(dir string, now time.Time, data []byte) (string, error) {
+	base := filepath.Join(dir, "config.corrupt-"+now.UTC().Format("20060102-150405"))
+	for i := 0; i < 10000; i++ {
+		name := base + ".json"
+		if i > 0 {
+			name = fmt.Sprintf("%s-%d.json", base, i)
+		}
+		f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if _, err := f.Write(data); err != nil {
+			_ = f.Close()
+			_ = os.Remove(name)
+			return "", err
+		}
+		if err := f.Close(); err != nil {
+			_ = os.Remove(name)
+			return "", err
+		}
+		return name, nil
+	}
+	return "", errors.New("too many corrupt config copies in the same second")
 }

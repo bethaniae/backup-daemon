@@ -62,16 +62,24 @@ func Open(dir string, secrets SecretStore, log *slog.Logger) (*Store, error) {
 	}
 
 	var loaded Config
+	corrupted := false
 	if err := json.Unmarshal(data, &loaded); err != nil {
-		corrupt := corruptName(paths.Dir, time.Now())
-		if writeErr := os.WriteFile(corrupt, data, 0o600); writeErr != nil {
+		corrupt, writeErr := preserveCorruptCopy(paths.Dir, time.Now(), data)
+		if writeErr != nil {
 			s.warn("Config could not be read (%v) and could not be preserved: %v", err, writeErr)
 		} else {
 			s.warn("Config could not be read (%v); a copy is at %s. Starting with defaults.", err, corrupt)
 		}
 		loaded = Default()
+		corrupted = true
 	}
-	loaded.Normalize()
+	for _, warning := range loaded.loadWarnings {
+		s.warn("%s", warning)
+	}
+	loaded.loadWarnings = nil
+	if loaded.Normalize() {
+		corrupted = true
+	}
 
 	// Preserve the config from before the Go app first touched it. The
 	// backup is written once and never overwritten.
@@ -81,7 +89,7 @@ func Open(dir string, secrets SecretStore, log *slog.Logger) (*Store, error) {
 		}
 	}
 
-	changed := false
+	changed := corrupted
 	if migrateSecrets(&loaded, secrets, func(format string, args ...any) {
 		s.warn(format, args...)
 	}) {

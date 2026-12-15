@@ -285,6 +285,123 @@ func TestApplyRESTCredentialsClearsStaleSecretOnSetFailure(t *testing.T) {
 	}
 }
 
+func TestOpenPersistsNormalizedIDsAcrossReopen(t *testing.T) {
+	dir := t.TempDir()
+	// Hand-edited config without IDs. Open must save the generated IDs so a
+	// second launch does not regenerate them.
+	data := `{"Repositories":[{"Name":"Docs","Location":"/srv/repo"}],"Jobs":[{"Name":"Nightly","RepositoryId":"x","ScheduleTime":"06:15:00"}]}`
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	first, err := Open(dir, &fakeSecrets{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg1 := first.Snapshot()
+	if len(cfg1.Repositories) != 1 || len(cfg1.Jobs) != 1 {
+		t.Fatalf("config = %+v", cfg1)
+	}
+	repoID, jobID := cfg1.Repositories[0].ID, cfg1.Jobs[0].ID
+	if repoID == "" || jobID == "" {
+		t.Fatalf("IDs not normalized: repo=%q job=%q", repoID, jobID)
+	}
+	second, err := Open(dir, &fakeSecrets{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg2 := second.Snapshot()
+	if cfg2.Repositories[0].ID != repoID || cfg2.Jobs[0].ID != jobID {
+		t.Fatalf("IDs changed across reopen: %q/%q -> %q/%q",
+			repoID, jobID, cfg2.Repositories[0].ID, cfg2.Jobs[0].ID)
+	}
+}
+
+func TestOpenPersistsDefaultsAfterCorruptRecovery(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(dir, &fakeSecrets{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	active, err := os.ReadFile(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(active, &raw); err != nil {
+		t.Fatalf("recovered config was not rewritten as valid JSON: %v\n%s", err, active)
+	}
+	// A second launch sees a valid config and creates no new corrupt copy.
+	second, err := Open(dir, &fakeSecrets{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Snapshot().Settings.ResticPath != "restic" {
+		t.Errorf("defaults lost: %+v", second.Snapshot().Settings)
+	}
+}
+
+func TestCorruptCopiesDoNotOverwriteWithinSameSecond(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
+	first, err := preserveCorruptCopy(dir, now, []byte("one"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := preserveCorruptCopy(dir, now, []byte("two"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first == second {
+		t.Fatalf("same corrupt filename reused: %s", first)
+	}
+	a, _ := os.ReadFile(first)
+	b, _ := os.ReadFile(second)
+	if string(a) != "one" || string(b) != "two" {
+		t.Fatalf("contents = %q / %q, want one / two", a, b)
+	}
+}
+
+func TestOpenToleratesMalformedJobTimeAlongsideValidData(t *testing.T) {
+	dir := t.TempDir()
+	data := `{
+		"Repositories":[{"Id":"r1","Name":"Docs","Location":"/srv/repo"}],
+		"Jobs":[
+			{"Id":"j1","Name":"Good","RepositoryId":"r1","ScheduleTime":"06:15:00"},
+			{"Id":"j2","Name":"BadTime","RepositoryId":"r1","ScheduleTime":"noon"},
+			{"Id":"j3","Name":"Good2","RepositoryId":"r1","ScheduleTime":"21:00:00"}
+		],
+		"Settings":{"ResticPath":"/opt/restic"}
+	}`
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := Open(dir, &fakeSecrets{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := store.Snapshot()
+	if len(cfg.Repositories) != 1 || cfg.Repositories[0].ID != "r1" {
+		t.Fatalf("repositories = %+v", cfg.Repositories)
+	}
+	if len(cfg.Jobs) != 3 {
+		t.Fatalf("jobs = %+v, want all three preserved", cfg.Jobs)
+	}
+	if cfg.Jobs[0].ScheduleTime.String() != "06:15" || cfg.Jobs[2].ScheduleTime.String() != "21:00" {
+		t.Errorf("valid schedules lost: %s / %s", cfg.Jobs[0].ScheduleTime, cfg.Jobs[2].ScheduleTime)
+	}
+	if cfg.Jobs[1].ScheduleTime.String() != "08:30" {
+		t.Errorf("invalid schedule = %s, want default 08:30", cfg.Jobs[1].ScheduleTime)
+	}
+	if cfg.Settings.ResticPath != "/opt/restic" {
+		t.Errorf("settings lost: %+v", cfg.Settings)
+	}
+	if len(store.Warnings()) == 0 {
+		t.Error("expected a warning about the invalid job time")
+	}
+}
+
 func mustTime(t *testing.T, value string) (out time.Time) {
 	t.Helper()
 	parsed, err := time.Parse(time.RFC3339, value)

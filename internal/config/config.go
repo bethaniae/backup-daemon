@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"time"
 )
 
@@ -35,6 +36,10 @@ type Job struct {
 	// scheduled run. Manual runs do not touch it, and failed or cancelled
 	// runs leave the slot open for a later tick.
 	LastScheduledDate string `json:"LastScheduledDate,omitempty"`
+
+	// parseWarning is set by UnmarshalJSON when a field was repaired instead
+	// of rejecting the job; Config.UnmarshalJSON turns it into a store warning.
+	parseWarning string
 }
 
 // Settings are app-wide options.
@@ -58,6 +63,84 @@ type Config struct {
 	Jobs                []Job        `json:"Jobs"`
 	Settings            Settings     `json:"Settings"`
 	LastVersionCheckUTC *Timestamp   `json:"LastVersionCheckUtc"`
+
+	// loadWarnings holds non-fatal per-entity parse problems found while
+	// decoding this config; Open surfaces them as store warnings.
+	loadWarnings []string
+}
+
+// UnmarshalJSON decodes the document field by field so one malformed job or
+// repository cannot turn the whole config into a corrupt file. Invalid jobs
+// and repositories are skipped (invalid schedule times fall back to the job
+// default) and recorded as warnings.
+func (c *Config) UnmarshalJSON(b []byte) error {
+	var raw struct {
+		Repositories        json.RawMessage `json:"Repositories"`
+		Jobs                json.RawMessage `json:"Jobs"`
+		Settings            json.RawMessage `json:"Settings"`
+		LastVersionCheckUTC json.RawMessage `json:"LastVersionCheckUtc"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	out := Default()
+	var warnings []string
+	if len(raw.Repositories) > 0 && string(raw.Repositories) != "null" {
+		var items []json.RawMessage
+		if err := json.Unmarshal(raw.Repositories, &items); err != nil {
+			return fmt.Errorf("decode Repositories: %w", err)
+		}
+		repos := make([]Repository, 0, len(items))
+		for i, item := range items {
+			var repo Repository
+			if err := json.Unmarshal(item, &repo); err != nil {
+				warnings = append(warnings, fmt.Sprintf("Skipped invalid repository #%d: %v", i+1, err))
+				continue
+			}
+			repos = append(repos, repo)
+		}
+		out.Repositories = repos
+	}
+	if len(raw.Jobs) > 0 && string(raw.Jobs) != "null" {
+		var items []json.RawMessage
+		if err := json.Unmarshal(raw.Jobs, &items); err != nil {
+			return fmt.Errorf("decode Jobs: %w", err)
+		}
+		jobs := make([]Job, 0, len(items))
+		for i, item := range items {
+			var job Job
+			if err := json.Unmarshal(item, &job); err != nil {
+				warnings = append(warnings, fmt.Sprintf("Skipped invalid job #%d: %v", i+1, err))
+				continue
+			}
+			if job.parseWarning != "" {
+				name := job.Name
+				if name == "" {
+					name = fmt.Sprintf("#%d", i+1)
+				}
+				warnings = append(warnings, fmt.Sprintf("Job %q: %s; using %s", name, job.parseWarning, job.ScheduleTime))
+			}
+			jobs = append(jobs, job)
+		}
+		out.Jobs = jobs
+	}
+	if len(raw.Settings) > 0 && string(raw.Settings) != "null" {
+		if err := json.Unmarshal(raw.Settings, &out.Settings); err != nil {
+			warnings = append(warnings, fmt.Sprintf("Settings could not be read; using defaults: %v", err))
+			out.Settings = Default().Settings
+		}
+	}
+	if len(raw.LastVersionCheckUTC) > 0 && string(raw.LastVersionCheckUTC) != "null" {
+		var ts Timestamp
+		if err := json.Unmarshal(raw.LastVersionCheckUTC, &ts); err != nil {
+			warnings = append(warnings, fmt.Sprintf("Ignored invalid LastVersionCheckUtc: %v", err))
+		} else {
+			out.LastVersionCheckUTC = &ts
+		}
+	}
+	*c = out
+	c.loadWarnings = warnings
+	return nil
 }
 
 // Default returns the same defaults the C# app constructed.
@@ -99,49 +182,75 @@ func (j *Job) UnmarshalJSON(b []byte) error {
 		Tags:         []string{},
 		ScheduleTime: NewDayTime(8, 30),
 	})
-	if err := json.Unmarshal(b, &tmp); err != nil {
+	var aux struct {
+		*alias
+		ScheduleTime json.RawMessage `json:"ScheduleTime"`
+	}
+	aux.alias = &tmp
+	if err := json.Unmarshal(b, &aux); err != nil {
 		return err
 	}
+	parseWarning := ""
+	if len(aux.ScheduleTime) > 0 && string(aux.ScheduleTime) != "null" {
+		var dt DayTime
+		if err := json.Unmarshal(aux.ScheduleTime, &dt); err != nil {
+			parseWarning = fmt.Sprintf("invalid schedule time %s (%v)", string(aux.ScheduleTime), err)
+		} else {
+			tmp.ScheduleTime = dt
+		}
+	}
 	*j = Job(tmp)
+	j.parseWarning = parseWarning
 	return nil
 }
 
 // Normalize fills gaps left by hand editing or older versions and gives
-// every entity an ID.
-func (c *Config) Normalize() {
+// every entity an ID. It reports whether anything changed so callers can
+// persist generated IDs and defaults.
+func (c *Config) Normalize() (changed bool) {
 	if c.Repositories == nil {
 		c.Repositories = []Repository{}
+		changed = true
 	}
 	if c.Jobs == nil {
 		c.Jobs = []Job{}
+		changed = true
 	}
 	if c.Settings.ResticPath == "" {
 		c.Settings.ResticPath = "restic"
+		changed = true
 	}
 	for i := range c.Repositories {
 		r := &c.Repositories[i]
 		if r.ID == "" {
 			r.ID = NewID()
+			changed = true
 		}
 		if r.Name == "" {
 			r.Name = "My Source"
+			changed = true
 		}
 	}
 	for i := range c.Jobs {
 		j := &c.Jobs[i]
 		if j.ID == "" {
 			j.ID = NewID()
+			changed = true
 		}
 		if j.Name == "" {
 			j.Name = "Daily Backup"
+			changed = true
 		}
 		if j.Excludes == nil {
 			j.Excludes = []string{}
+			changed = true
 		}
 		if j.Tags == nil {
 			j.Tags = []string{}
+			changed = true
 		}
 	}
+	return changed
 }
 
 // NewID returns a 32-character hex ID, like Guid.NewGuid().ToString("N").
