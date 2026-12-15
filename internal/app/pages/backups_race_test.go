@@ -1,6 +1,7 @@
 package pages
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -37,8 +38,10 @@ case "$1" in
     ;;
   ls)
     snap="$3"
-    touch "$STATE/ls-started-$snap"
-    while [ ! -f "$STATE/ls-go-$snap" ]; do sleep 0.01; done
+    if [ -f "$STATE/delay-ls-$snap" ]; then
+      touch "$STATE/ls-started-$snap"
+      while [ ! -f "$STATE/ls-go-$snap" ]; do sleep 0.01; done
+    fi
     if [ -f "$STATE/nodes-$snap" ]; then cat "$STATE/nodes-$snap"; fi
     touch "$STATE/ls-done-$snap"
     ;;
@@ -71,11 +74,16 @@ esac
 	}
 	svc := restic.New(script, filepath.Join(dir, "cache"))
 	svc.ParentEnv = append(os.Environ(), "STATE="+state)
+	ctx, cancel := context.WithCancel(context.Background())
 	services := &lib.Services{
-		Store: store, Restic: svc, Secrets: sec,
+		Store: store, Restic: svc, Secrets: sec, Ctx: ctx,
 		Paths: store.Paths(), Host: &lib.UiHost{}, Status: &lib.AppRuntime{},
 	}
 	services.Resolver = lib.NewRepositoryResolver(store, sec)
+	t.Cleanup(func() {
+		cancel()
+		services.StopWork(3 * time.Second)
+	})
 	return services, state
 }
 
@@ -105,12 +113,12 @@ func waitBackups(t *testing.T, svc *lib.Services, cond func() bool) {
 func TestBackupsRefreshDuringLoadDropsStaleSnapshots(t *testing.T) {
 	svc, state := delayedBackupsServices(t)
 	p := NewBackupsPage(svc)
-	p.Ensure(svc.Config())
+	svc.Host.Update(func() { p.Ensure(svc.Config()) })
 	waitForPath(t, filepath.Join(state, "snap-started-1"))
 
 	writeStateFile(t, filepath.Join(state, "snap-out-1"), `[{"id":"s1","time":"2025-01-01T00:00:00Z"}]`)
 	writeStateFile(t, filepath.Join(state, "snap-out-2"), `[{"id":"s2","time":"2025-01-02T00:00:00Z"}]`)
-	p.Refresh()
+	svc.Host.Update(p.Refresh)
 	waitForPath(t, filepath.Join(state, "snap-started-2"))
 
 	// Let the old load finish while the new one is still running.
@@ -127,21 +135,24 @@ func TestBackupsRefreshDuringLoadDropsStaleSnapshots(t *testing.T) {
 	}
 	waitBackups(t, svc, func() bool {
 		return len(p.snapshots) == 1 && p.snapshots[0].ID == "s2" &&
-			!p.snapLoading && p.snapRepoLoaded == "r1"
+			!p.snapLoading && !p.contentsLoading && p.contentsFor == "s2" &&
+			p.snapRepoLoaded == "r1"
 	})
 }
 
 func TestBackupsInvalidateDuringLoadDropsStaleSnapshots(t *testing.T) {
 	svc, state := delayedBackupsServices(t)
 	p := NewBackupsPage(svc)
-	p.Ensure(svc.Config())
+	svc.Host.Update(func() { p.Ensure(svc.Config()) })
 	waitForPath(t, filepath.Join(state, "snap-started-1"))
 
 	writeStateFile(t, filepath.Join(state, "snap-out-1"), `[{"id":"s1","time":"2025-01-01T00:00:00Z"}]`)
 	writeStateFile(t, filepath.Join(state, "snap-out-2"), `[{"id":"s2","time":"2025-01-02T00:00:00Z"}]`)
 	// A finished backup marks the list stale while the old load is running.
-	p.Invalidate()
-	p.Ensure(svc.Config())
+	svc.Host.Update(func() {
+		p.Invalidate()
+		p.Ensure(svc.Config())
+	})
 	waitForPath(t, filepath.Join(state, "snap-started-2"))
 
 	if err := os.WriteFile(filepath.Join(state, "snap-go-1"), nil, 0o600); err != nil {
@@ -156,7 +167,9 @@ func TestBackupsInvalidateDuringLoadDropsStaleSnapshots(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitBackups(t, svc, func() bool {
-		return len(p.snapshots) == 1 && p.snapshots[0].ID == "s2" && p.snapRepoLoaded == "r1"
+		return len(p.snapshots) == 1 && p.snapshots[0].ID == "s2" &&
+			!p.snapLoading && !p.contentsLoading && p.contentsFor == "s2" &&
+			p.snapRepoLoaded == "r1"
 	})
 }
 
@@ -165,15 +178,16 @@ func TestBackupsEmptyRepoInvalidatesInFlightContents(t *testing.T) {
 	writeStateFile(t, filepath.Join(state, "snap-out-1"), `[{"id":"s1","time":"2025-01-01T00:00:00Z"}]`)
 	writeStateFile(t, filepath.Join(state, "snap-out-2"), `[]`)
 	writeStateFile(t, filepath.Join(state, "nodes-s1"), "{\"path\":\"/data/a.txt\",\"type\":\"file\"}\n")
+	writeStateFile(t, filepath.Join(state, "delay-ls-s1"), "")
 	p := NewBackupsPage(svc)
-	p.Ensure(svc.Config())
+	svc.Host.Update(func() { p.Ensure(svc.Config()) })
 	waitForPath(t, filepath.Join(state, "snap-started-1"))
 	if err := os.WriteFile(filepath.Join(state, "snap-go-1"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	waitForPath(t, filepath.Join(state, "ls-started-s1"))
 
-	p.Refresh()
+	svc.Host.Update(p.Refresh)
 	waitForPath(t, filepath.Join(state, "snap-started-2"))
 	if err := os.WriteFile(filepath.Join(state, "snap-go-2"), nil, 0o600); err != nil {
 		t.Fatal(err)
@@ -197,14 +211,23 @@ func TestBackupsEmptyRepoInvalidatesInFlightContents(t *testing.T) {
 func TestBackupsSrcSwitchDuringRestoreDoesNotLandStatusOnNewSource(t *testing.T) {
 	svc, state := delayedBackupsServices(t)
 	p := NewBackupsPage(svc)
-	p.repoID.Set("r1")
 	repo := svc.Config().Repositories[0]
 	target := filepath.Join(t.TempDir(), "copy")
-	p.restoreTo(repo, "snap1", "s1", target)
+	svc.Host.Update(func() {
+		p.repoID.Set("r1")
+		p.restoreTo(repo, "snap1", "s1", target)
+	})
 	waitForPath(t, filepath.Join(state, "restore-started-snap1"))
 
-	p.repoID.Set("r2")
-	p.clearRepo()
+	svc.Host.Update(func() {
+		p.repoID.Set("r2")
+		p.clearRepo()
+	})
+	svc.Host.Update(func() {
+		if p.repoID.Peek() != "r2" {
+			t.Errorf("repoID = %q, want r2", p.repoID.Peek())
+		}
+	})
 	if err := os.WriteFile(filepath.Join(state, "restore-go-snap1"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -239,11 +262,14 @@ func TestBackupsFolderPickerMarksBusySynchronously(t *testing.T) {
 		<-release
 		return "", nil
 	}
-	p.restoreSelected()
-	if !p.snapBusy {
-		t.Fatal("restore was not marked busy synchronously")
-	}
-	p.restoreSelected() // must be ignored while the picker is open
+	svc.Host.Update(p.restoreSelected)
+	svc.Host.Update(func() {
+		if !p.snapBusy {
+			t.Fatal("restore was not marked busy synchronously")
+		}
+	})
+	// A second click while the picker is open must be ignored.
+	svc.Host.Update(p.restoreSelected)
 	time.Sleep(30 * time.Millisecond)
 	mu.Lock()
 	gotCalls := calls
@@ -253,7 +279,9 @@ func TestBackupsFolderPickerMarksBusySynchronously(t *testing.T) {
 	}
 	close(release)
 	waitBackups(t, svc, func() bool { return !p.snapBusy })
-	if got := p.status.Get(); got != "" {
-		t.Errorf("cancelled folder picker status = %q, want empty", got)
-	}
+	svc.Host.Update(func() {
+		if got := p.status.Get(); got != "" {
+			t.Errorf("cancelled folder picker status = %q, want empty", got)
+		}
+	})
 }

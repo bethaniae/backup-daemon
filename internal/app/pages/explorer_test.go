@@ -417,8 +417,10 @@ esac
 
 	writeStateFile(t, filepath.Join(state, "snapshots"), `[{"id":"s1","short_id":"s1","time":"2025-01-01T00:00:00Z","paths":["/data"]}]`)
 	p := NewExplorerPage(svc, nil)
-	p.repoID.Set("r1")
-	p.Ensure(svc.Config())
+	svc.Host.Update(func() {
+		p.repoID.Set("r1")
+		p.Ensure(svc.Config())
+	})
 	waitBackups(t, svc, func() bool {
 		return len(p.snapshots) == 1 && p.snapshots[0].ID == "s1"
 	})
@@ -426,10 +428,13 @@ esac
 	// A finished backup adds a snapshot; after Invalidate the next Ensure
 	// must reload rather than keep the stale list.
 	writeStateFile(t, filepath.Join(state, "snapshots"), `[{"id":"s2","short_id":"s2","time":"2025-01-02T00:00:00Z","paths":["/data"]}]`)
-	p.Invalidate()
-	p.Ensure(svc.Config())
+	svc.Host.Update(func() {
+		p.Invalidate()
+		p.Ensure(svc.Config())
+	})
 	waitBackups(t, svc, func() bool {
-		return len(p.snapshots) == 1 && p.snapshots[0].ID == "s2" && p.snapID.Peek() == "s2"
+		return len(p.snapshots) == 1 && p.snapshots[0].ID == "s2" &&
+			p.snapID.Peek() == "s2" && !p.entriesLoad && p.entriesFor == "s2"
 	})
 }
 
