@@ -56,9 +56,18 @@ Known implementation notes and deviations:
   4% CPU while the window is focused on this software renderer and nothing
   when the window is hidden or unfocused.
 - Decisions taken for the open questions: SFTP stays as a pass-through with no
-  host-key prompt (REST is the supported path); Windows uses MyGo's per-user
-  installer; no code-signing configuration is committed yet; macOS remains out
-  of scope; only this installation is in the migration scope.
+  host-key prompt by default (REST is the supported path) with an optional
+  strict-`known_hosts` Settings toggle; Windows uses MyGo's per-user installer;
+  no code-signing configuration is committed yet; macOS remains out of scope;
+  only this installation is in the migration scope.
+- Optional parity gaps are intentionally out of scope for this pass:
+  `restic.Service.Check` has no UI integrity-check action, and Settings has no
+  REST-only connection test (Sources' Test connection validates repository
+  auth/connectivity). Notifications use MyGo's API, which has no
+  severity/urgency field, so errors remain distinguishable by title/body text.
+- Manual desktop/VM checks (Windows tray/notifications/installer/start-at-login,
+  Linux X11/Wayland tray fallback, clean-VM `.deb` install, Action Center toast
+  decision) are tracked in `docs/platform-qa.md`.
 
 Still to verify before cutover (requires real desktops/VMs):
 

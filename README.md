@@ -17,20 +17,23 @@ available for rollback (see [Migrating from the C# app](#migrating-from-the-c-ap
 
 - **Tray-first operation** — tray icon with Open Dashboard, Sync now,
   Pause/Resume schedule, and Quit. Closing the window returns to the tray, and
-  the tooltip shows the running job.
+  the tooltip shows the running job. The sidebar also offers Pause/Resume when
+  no tray is available, and the pause state is saved across restarts.
 - **Scheduled backups** — each enabled job runs once per day at its configured
   time, with per-job excludes and tags. The schedule survives restarts; a job
   whose time has passed runs on the next 60-second tick.
-- **Manual sync** — run the first enabled job from the tray or dashboard, or a
-  specific job from the Jobs page.
+- **Manual sync** — run the first idle enabled job from the tray or dashboard,
+  or a specific job from the Jobs page.
 - **Sources and jobs** — add, edit, test, initialize, and delete restic
   repositories on the Sources page; configure schedules, excludes, and tags on
   the Jobs page.
 - **Snapshot browsing and restore** — list snapshots, inspect their contents,
   restore one into a folder, or save individual files from the Explorer page.
-- **Recent runs** — success/failure, duration, and bytes added in the dashboard.
+- **Recent runs** — success/failure, duration, and bytes added in the dashboard;
+  history is saved across restarts and removed when a job is deleted.
 - **Notifications** — completion and failure notifications for manual and
-  scheduled runs; clicking one focuses the window.
+  scheduled runs; clicking one focuses the window. (MyGo's notification API has
+  no severity field, so failures are identified by their title/body text.)
 - **Credential-store integration** — repository and rest-server passwords go
   into the OS keychain (Keychain, Credential Manager, Secret Service) when one
   is available, with a plaintext `config.json` fallback and a visible warning.
@@ -117,8 +120,8 @@ The Go app deliberately keeps the previous app's data paths:
 |---|---|
 | `config.json` | Repositories, jobs, settings |
 | `config.pre-go.json` | Original config from the first Go launch (may contain plaintext passwords until deleted from Settings) |
-| `app.log` | Diagnostic log |
-| `crash.log` | Panics with stack traces |
+| `app.log` | Diagnostic log (rotates to `app.log.1` at 5 MiB) |
+| `crash.log` | Panics from the main or background goroutines, with stack traces |
 | `restic-cache/` | restic cache directory |
 
 The first launch migrates plaintext passwords into the credential store when
@@ -249,6 +252,19 @@ Rollback: quit the Go app, reinstall the C# release, restore
 `config.pre-go.json` if necessary, and re-enter any passwords the Go app moved
 into the credential store. The restic repository itself is never changed by the
 migration.
+
+Manual desktop checks that cannot run in CI are listed in
+[`docs/platform-qa.md`](docs/platform-qa.md). The `restic check` wrapper is
+available in the service layer but no integrity-check action is exposed in the
+UI; Settings has no REST-only connection test because repository connectivity
+and auth are tested per source on **Sources**.
+
+## Notifications
+
+Desktop notifications use MyGo's native notification API. The API exposes
+title, subtitle, body, silent/group/image/sender options but no severity or
+urgency field, so error notifications are distinguished by their wording and
+not by a platform severity style.
 
 ## Security notes
 

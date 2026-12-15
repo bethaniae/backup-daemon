@@ -136,9 +136,10 @@ confirmation are needed for `rest:` sources.
 
 ## Updating rest-server
 
+The compose file pins `restic/rest-server:0.14.0` for reproducible upgrades.
+To update, change the tag in `compose.yaml`, then run:
+
 ```sh
 docker compose pull
 docker compose up -d
 ```
-
-Pin `image:` to a specific tag if you want reproducible upgrades.

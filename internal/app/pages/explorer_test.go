@@ -68,7 +68,7 @@ func TestExplorerRendersSnapshotFiles(t *testing.T) {
 	p.entriesFor = "s1"
 	tt := ui.NewTester(func() { p.View(cfg) }, 1000, 700)
 	assertViewClean(t, tt)
-	for _, want := range []string{"Explorer", "My Source", "Vault", "docs", "notes.txt", "Open", "Download…", "2.0 KiB"} {
+	for _, want := range []string{"Explorer", "My Source", "Vault", "docs", "notes.txt", "Open", "Download…", "2.0 KB"} {
 		if !tt.HasText(want) {
 			t.Errorf("missing %q; texts: %q", want, tt.Texts())
 		}
@@ -436,6 +436,36 @@ esac
 		return len(p.snapshots) == 1 && p.snapshots[0].ID == "s2" &&
 			p.snapID.Peek() == "s2" && !p.entriesLoad && p.entriesFor == "s2"
 	})
+}
+
+func TestExplorerSortsCaseInsensitiveTiesDeterministically(t *testing.T) {
+	tree := map[string]map[string]explorerItem{
+		"": {
+			"a": {name: "a", rel: "a"},
+			"A": {name: "A", rel: "A"},
+			"b": {name: "b", rel: "b"},
+		},
+	}
+	p := NewExplorerPage(nil, nil)
+	p.tree = tree
+	var first []string
+	for i := 0; i < 100; i++ {
+		items := p.currentItems()
+		got := make([]string, len(items))
+		for j, item := range items {
+			got[j] = item.name
+		}
+		if i == 0 {
+			first = got
+			if strings.Join(first, ",") != "A,a,b" {
+				t.Fatalf("order = %v, want [A a b]", first)
+			}
+			continue
+		}
+		if strings.Join(got, ",") != strings.Join(first, ",") {
+			t.Fatalf("iteration %d order changed: %v vs %v", i, got, first)
+		}
+	}
 }
 
 func TestExplorerOpensDirectory(t *testing.T) {

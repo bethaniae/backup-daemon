@@ -46,12 +46,18 @@ func (n *Notifier) SetShowWindow(fn func()) {
 
 // Show displays a notification. It is best effort: failures are logged and
 // never interrupt backups.
+//
+// MyGo v1.0.0-beta.7's NotificationOptions has no severity/urgency field
+// (only Title, Subtitle, Body, Silent, Group, Image and Sender), so isError
+// cannot be passed to the platform. Callers distinguish failures through the
+// notification title/body wording ("failed", "problem") and we record the
+// severity in the diagnostic log.
 func (n *Notifier) Show(title, body string, isError bool) {
 	if !n.Enabled() {
 		return
 	}
 	if !mygo.NotificationsSupported() {
-		n.log.Debug("notifications are not supported on this system", "title", title)
+		n.log.Debug("notifications are not supported on this system", "title", title, "is_error", isError)
 		return
 	}
 	notif := mygo.NewNotification(mygo.NotificationOptions{
@@ -65,6 +71,6 @@ func (n *Notifier) Show(title, body string, isError bool) {
 		notif.OnClick(showWindow)
 	}
 	if err := notif.Show(); err != nil {
-		n.log.Warn("show notification", "title", title, "error", err)
+		n.log.Warn("show notification", "title", title, "is_error", isError, "error", err)
 	}
 }

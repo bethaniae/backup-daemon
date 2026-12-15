@@ -420,7 +420,16 @@ func (p *ExplorerPage) currentItems() []explorerItem {
 		case b.dir && !a.dir:
 			return 1
 		}
-		return strings.Compare(strings.ToLower(a.name), strings.ToLower(b.name))
+		if cmp := strings.Compare(strings.ToLower(a.name), strings.ToLower(b.name)); cmp != 0 {
+			return cmp
+		}
+		if cmp := strings.Compare(a.name, b.name); cmp != 0 {
+			return cmp
+		}
+		if cmp := strings.Compare(a.rel, b.rel); cmp != 0 {
+			return cmp
+		}
+		return strings.Compare(a.snapshotPath, b.snapshotPath)
 	})
 	return items
 }

@@ -71,8 +71,13 @@ func main() {
 	}
 }
 
+// maxAppLogSize caps app.log; when it reaches the cap it is rotated to
+// app.log.1 (keeping one previous file) and a fresh app.log is started.
+const maxAppLogSize = 5 * 1024 * 1024
+
 func setupLogging(dir string) (*slog.Logger, func()) {
 	path := filepath.Join(dir, "app.log")
+	rotateLog(path, maxAppLogSize)
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		log := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -83,4 +88,17 @@ func setupLogging(dir string) (*slog.Logger, func()) {
 	log := slog.New(slog.NewTextHandler(writer, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(log)
 	return log, func() { _ = f.Close() }
+}
+
+func rotateLog(path string, maxSize int64) {
+	if maxSize <= 0 {
+		return
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() || info.Size() < maxSize {
+		return
+	}
+	rotated := path + ".1"
+	_ = os.Remove(rotated)
+	_ = os.Rename(path, rotated)
 }
