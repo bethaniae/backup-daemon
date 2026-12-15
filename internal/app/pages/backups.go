@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"time"
 
@@ -40,17 +41,35 @@ type BackupsPage struct {
 
 	status *ui.Signal[string]
 
-	restoreCancel context.CancelFunc
-	restoreGen    int
+	restoreCancel  context.CancelFunc
+	restoreGen     int
+	pendingRestore *pendingRestore
+	confirmRestore *ui.Signal[bool]
+}
+
+type pendingRestore struct {
+	gen        int
+	repo       config.Repository
+	snapshotID string
+	shortID    string
+	target     string
+	ctx        context.Context
+	cancel     context.CancelFunc
+}
+
+type restoreTargetState struct {
+	Exists bool
+	Empty  bool
 }
 
 func NewBackupsPage(svc *lib.Services) *BackupsPage {
 	return &BackupsPage{
 		svc: svc, pageState: newPageState(),
-		repoID:     newSignal(""),
-		snapSel:    newSignal(""),
-		contentSel: newSignal(""),
-		status:     newSignal(""),
+		repoID:         newSignal(""),
+		snapSel:        newSignal(""),
+		contentSel:     newSignal(""),
+		status:         newSignal(""),
+		confirmRestore: newSignal(false),
 	}
 }
 
@@ -67,6 +86,12 @@ func (p *BackupsPage) View(cfg config.Config) {
 		p.clearRepo()
 		p.Ensure(cfg)
 		p.bump()
+	})
+	ui.Watch(func() bool { return p.confirmRestore.Get() }, func(open, prev bool) {
+		if prev && !open && p.pendingRestore != nil {
+			// Escape or other dismissal of the alert refuses the restore.
+			p.cancelPendingRestore()
+		}
 	})
 	ui.Watch(func() string { return p.snapSel.Get() }, func(id, prev string) {
 		if id == prev || id == "" || p.contentsFor == id {
@@ -167,9 +192,14 @@ func (p *BackupsPage) View(cfg config.Config) {
 				})
 			})
 
-			components.Muted("Select a snapshot, then choose Pull a copy to restore it into a folder.")
+			components.Muted("Select a snapshot, then choose Pull a copy to restore it into a folder. Files keep their original absolute paths inside the chosen folder.")
 		})
 	})
+
+	ui.AlertDialog(p.confirmRestore, "Copy into a folder that already has files?",
+		"restic will overwrite files with the same names. It preserves the original absolute path hierarchy under the target folder.",
+		ui.AlertButton{Label: "Cancel", OnClick: p.cancelPendingRestore},
+		ui.AlertButton{Label: "Copy anyway", Destructive: true, OnClick: p.confirmRestoreOverwrite})
 }
 
 func (p *BackupsPage) Ensure(cfg config.Config) {
@@ -208,6 +238,11 @@ func (p *BackupsPage) clearRepo() {
 	p.contentsFor = ""
 	p.contentSel.Set("")
 	p.snapRepoLoaded = ""
+	if p.pendingRestore != nil {
+		p.pendingRestore.cancel()
+		p.pendingRestore = nil
+		p.confirmRestore.Set(false)
+	}
 	p.status.Set("")
 }
 
@@ -357,11 +392,12 @@ func (p *BackupsPage) restoreSelected() {
 	p.restoreGen++
 	gen := p.restoreGen
 	p.svc.Go(func() {
-		ctx, cancel := context.WithCancel(p.svc.Context())
-		defer cancel()
 		target, err := p.svc.Host.ChooseFolder("Choose where to copy the backup", initial)
 		if err != nil {
 			p.svc.Host.Update(func() {
+				if gen != p.restoreGen {
+					return
+				}
 				p.status.Set("Folder picker failed: " + err.Error())
 				p.bump()
 			})
@@ -370,40 +406,93 @@ func (p *BackupsPage) restoreSelected() {
 		if target == "" {
 			return
 		}
-		if ctx.Err() != nil {
-			p.svc.Host.Update(func() {
-				if gen != p.restoreGen {
-					return
-				}
-				p.status.Set("Restore cancelled.")
-				p.bump()
-			})
-			return
-		}
 		p.svc.Host.Update(func() {
 			if gen != p.restoreGen {
 				return
 			}
-			p.snapBusy = true
-			p.restoreCancel = cancel
-			p.status.Set("Copying backup to " + target + "…")
-			p.bump()
+			p.restoreTo(repoCopy, snapshotID, shortID, target)
 		})
+	})
+}
 
-		resolved, rerr := p.svc.Resolver.Resolve(repoCopy)
+// inspectRestoreTarget reports whether the target exists and, if it is a
+// folder, whether it is empty.
+func inspectRestoreTarget(target string) (restoreTargetState, error) {
+	info, err := os.Stat(target)
+	if errors.Is(err, os.ErrNotExist) {
+		return restoreTargetState{}, nil
+	}
+	if err != nil {
+		return restoreTargetState{}, err
+	}
+	if !info.IsDir() {
+		return restoreTargetState{}, fmt.Errorf("restore target %q is not a folder", target)
+	}
+	entries, err := os.ReadDir(target)
+	if err != nil {
+		return restoreTargetState{}, err
+	}
+	return restoreTargetState{Exists: true, Empty: len(entries) == 0}, nil
+}
+
+// restoreTo validates the target and either starts the restore or asks the
+// user to confirm overwriting files in a non-empty folder.
+func (p *BackupsPage) restoreTo(repo config.Repository, snapshotID, shortID, target string) {
+	p.restoreGen++
+	gen := p.restoreGen
+	ctx, cancel := context.WithCancel(p.svc.Context())
+	state, err := inspectRestoreTarget(target)
+	if err != nil {
+		cancel()
+		p.status.Set("Restore failed: " + err.Error())
+		p.bump()
+		return
+	}
+	pr := &pendingRestore{
+		gen: gen, repo: repo, snapshotID: snapshotID, shortID: shortID,
+		target: target, ctx: ctx, cancel: cancel,
+	}
+	if state.Exists && !state.Empty {
+		if p.pendingRestore != nil {
+			p.pendingRestore.cancel()
+		}
+		p.pendingRestore = pr
+		p.confirmRestore.Set(true)
+		p.status.Set("This folder already contains files. Confirm to continue.")
+		p.bump()
+		return
+	}
+	p.startRestore(pr)
+}
+
+func (p *BackupsPage) startRestore(pr *pendingRestore) {
+	if pr.gen != p.restoreGen {
+		pr.cancel()
+		return
+	}
+	p.pendingRestore = nil
+	p.confirmRestore.Set(false)
+	p.snapBusy = true
+	p.restoreCancel = pr.cancel
+	p.status.Set("Copying backup to " + pr.target + "…")
+	p.bump()
+
+	p.svc.Go(func() {
+		resolved, rerr := p.svc.Resolver.Resolve(pr.repo)
+		var err error
 		if rerr != nil {
 			err = rerr
 		} else {
-			err = p.svc.Restic.Restore(ctx, resolved, snapshotID, target, nil)
+			err = p.svc.Restic.Restore(pr.ctx, resolved, pr.snapshotID, pr.target, nil)
 		}
 		p.svc.Host.Update(func() {
-			if gen != p.restoreGen {
+			if pr.gen != p.restoreGen {
 				return
 			}
 			p.snapBusy = false
 			p.restoreCancel = nil
 			if err != nil {
-				if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+				if errors.Is(err, context.Canceled) || errors.Is(pr.ctx.Err(), context.Canceled) {
 					p.status.Set("Restore cancelled.")
 				} else {
 					p.status.Set("Restore failed: " + err.Error())
@@ -413,11 +502,30 @@ func (p *BackupsPage) restoreSelected() {
 			}
 			p.status.Set("Copy complete.")
 			p.bump()
+			p.svc.Notifier.Show("Copy complete", fmt.Sprintf("Restored backup %s to %s.", pr.shortID, pr.target), false)
 		})
-		if err == nil {
-			p.svc.Notifier.Show("Copy complete", fmt.Sprintf("Restored backup %s to %s.", shortID, target), false)
-		}
 	})
+}
+
+func (p *BackupsPage) confirmRestoreOverwrite() {
+	pr := p.pendingRestore
+	if pr == nil {
+		return
+	}
+	p.pendingRestore = nil
+	p.startRestore(pr)
+}
+
+func (p *BackupsPage) cancelPendingRestore() {
+	pr := p.pendingRestore
+	if pr == nil {
+		return
+	}
+	p.pendingRestore = nil
+	pr.cancel()
+	p.confirmRestore.Set(false)
+	p.status.Set("Restore cancelled.")
+	p.bump()
 }
 
 func (p *BackupsPage) cancelRestore() {
