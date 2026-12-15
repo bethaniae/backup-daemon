@@ -272,6 +272,7 @@ func TestSaveRepoEmbeddedCredentialsFallbackWithoutKeyring(t *testing.T) {
 	p.repoEditor.Name.Set("Fallback")
 	p.repoEditor.LocalPath.Set("/data")
 	p.repoEditor.Location.Set("rest:https://alice:restsecret@example.com/repo/")
+	p.repoEditor.Password.Set("repopass")
 	p.SaveRepo()
 
 	repo := svc.Config().Repositories[0]

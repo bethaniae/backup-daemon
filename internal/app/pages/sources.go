@@ -280,6 +280,33 @@ func (p *SourcesPage) NewRepo() {
 	p.bump()
 }
 
+type secretSnapshot struct {
+	value  string
+	exists bool
+}
+
+func snapshotSecret(secrets config.SecretStore, key string) secretSnapshot {
+	if secrets == nil {
+		return secretSnapshot{}
+	}
+	v, err := secrets.Get(key)
+	if err == nil && v != "" {
+		return secretSnapshot{value: v, exists: true}
+	}
+	return secretSnapshot{}
+}
+
+func restoreSecret(secrets config.SecretStore, key string, snap secretSnapshot) {
+	if secrets == nil {
+		return
+	}
+	if snap.exists {
+		_ = secrets.Set(key, snap.value)
+	} else {
+		_ = secrets.Delete(key)
+	}
+}
+
 func (p *SourcesPage) SaveRepo() {
 	e := &p.repoEditor
 	if !e.Loaded {
@@ -301,25 +328,36 @@ func (p *SourcesPage) SaveRepo() {
 		e.Status.Set("Source location is not a valid restic location.")
 		return
 	}
+	cfg := p.svc.Config()
+	typedPassword := e.Password.Get()
+	if typedPassword == "" && cfg.FindRepository(e.ID) == nil {
+		e.Status.Set("Enter the repository password.")
+		return
+	}
 
+	// Generate a new ID locally; it only becomes the editor's ID after the
+	// config write succeeds.
 	id := e.ID
 	if id == "" {
 		id = config.NewID()
-		e.ID = id
 	}
+	repoPasswordKey := config.RepoPasswordKey(id)
+	restPasswordKey := config.RepoRESTPasswordKey(id)
+	oldRepoSecret := snapshotSecret(p.svc.Secrets, repoPasswordKey)
+	oldRestSecret := snapshotSecret(p.svc.Secrets, restPasswordKey)
 
-	// Write secrets first: if the credential store is unavailable, keep the
-	// plaintext in config.json rather than losing the password.
-	typedPassword := e.Password.Get()
+	// Write secrets first, keeping plaintext fallbacks when the credential
+	// store is unavailable. If the config write fails, restore both entries
+	// so ID/secret state stays consistent.
+	var warnings []string
+	repoPassword := ""
 	if typedPassword != "" {
-		if err := p.svc.Secrets.Set(config.RepoPasswordKey(id), typedPassword); err == nil {
-			typedPassword = ""
-		} else {
+		if err := p.svc.Secrets.Set(repoPasswordKey, typedPassword); err != nil {
 			// Do not leave an older credential-store entry behind that would
 			// take precedence over the new plaintext fallback.
-			_ = p.svc.Secrets.Delete(config.RepoPasswordKey(id))
-			p.svc.Status.SetKeyringWarning(fmt.Sprintf("Credential store unavailable (%v): repository passwords stay in config.json. Protect that file.", err))
-			e.Status.Set(fmt.Sprintf("Saved without the credential store (%v); the password is in config.json.", err))
+			_ = p.svc.Secrets.Delete(repoPasswordKey)
+			repoPassword = typedPassword
+			warnings = append(warnings, fmt.Sprintf("repository password kept in config.json (%v)", err))
 		}
 	}
 
@@ -329,12 +367,9 @@ func (p *SourcesPage) SaveRepo() {
 	restUser = restUpdate.Username
 	restPassword := ""
 	if restUpdate.PasswordUpdated {
-		if restUpdate.Stored {
-			restPassword = ""
-		} else {
+		if !restUpdate.Stored {
 			restPassword = restUpdate.Password
-			p.svc.Status.SetKeyringWarning(fmt.Sprintf("Credential store unavailable (%v): REST passwords stay in config.json. Protect that file.", restUpdate.StoreErr))
-			e.Status.Set(fmt.Sprintf("Saved without the credential store (%v); the REST password is in config.json.", restUpdate.StoreErr))
+			warnings = append(warnings, fmt.Sprintf("REST password kept in config.json (%v)", restUpdate.StoreErr))
 		}
 	}
 	ca := strings.TrimSpace(e.CACertPath.Get())
@@ -352,9 +387,9 @@ func (p *SourcesPage) SaveRepo() {
 		repo.Notes = &notes
 		repo.RestUsername = restUser
 		repo.CACertPath = ca
-		if e.Password.Get() != "" {
+		if typedPassword != "" {
 			// Empty means the password moved to the credential store.
-			repo.Password = typedPassword
+			repo.Password = repoPassword
 		}
 		if restUpdate.PasswordUpdated {
 			repo.RestPassword = restPassword
@@ -362,14 +397,19 @@ func (p *SourcesPage) SaveRepo() {
 		return nil
 	})
 	if err != nil {
+		restoreSecret(p.svc.Secrets, repoPasswordKey, oldRepoSecret)
+		restoreSecret(p.svc.Secrets, restPasswordKey, oldRestSecret)
 		e.Status.Set("Save failed: " + err.Error())
 		return
 	}
+	e.ID = id
 	e.Password.Set("")
 	e.RestPassword.Set("")
 	e.Loaded = true
-	if status := e.Status.Get(); status != "" {
-		e.Status.Set(status + " Saved.")
+	if len(warnings) > 0 {
+		msg := "Saved without the OS credential store: " + strings.Join(warnings, "; ") + "."
+		e.Status.Set(msg)
+		p.svc.Status.SetKeyringWarning(strings.Join(warnings, "; "))
 	} else {
 		e.Status.Set("Saved.")
 	}
