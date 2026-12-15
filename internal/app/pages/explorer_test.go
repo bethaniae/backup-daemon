@@ -5,12 +5,14 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/egoist/mygo/ui"
 
+	"github.com/bethaniae/backup-daemon/internal/app/lib"
 	"github.com/bethaniae/backup-daemon/internal/config"
 	"github.com/bethaniae/backup-daemon/internal/restic"
 )
@@ -192,6 +194,183 @@ func assertNoTempFiles(t *testing.T, dir, target string) {
 		if entry.Name() != target {
 			t.Errorf("leftover file in target directory: %s", entry.Name())
 		}
+	}
+}
+
+func explorerRaceServices(t *testing.T) (*lib.Services, string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture")
+	}
+	dir := t.TempDir()
+	state := filepath.Join(dir, "state")
+	if err := os.MkdirAll(state, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(dir, "restic")
+	body := `#!/bin/sh
+case "$1" in
+  ls)
+    snap="$3"
+    touch "$STATE/started-$snap"
+    while [ ! -f "$STATE/go-$snap" ]; do sleep 0.01; done
+    cat "$STATE/nodes-$snap"
+    ;;
+  snapshots)
+    repo="$(basename "$RESTIC_REPOSITORY")"
+    if [ -f "$STATE/snapshots-$repo" ]; then cat "$STATE/snapshots-$repo"; else echo '[]'; fi
+    ;;
+esac
+`
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sec := &memSecrets{}
+	store, err := config.Open(dir, sec, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = sec.Set(config.RepoPasswordKey("r1"), "pw")
+	_ = sec.Set(config.RepoPasswordKey("r2"), "pw")
+	if err := store.Update(func(c *config.Config) error {
+		c.Repositories = append(c.Repositories,
+			config.Repository{ID: "r1", Name: "One", LocalPath: "/data", Location: "/repo1"},
+			config.Repository{ID: "r2", Name: "Two", LocalPath: "/data2", Location: "/repo2"},
+		)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	svc := restic.New(script, filepath.Join(dir, "cache"))
+	svc.ParentEnv = append(os.Environ(), "STATE="+state)
+	services := &lib.Services{
+		Store: store, Restic: svc, Secrets: sec,
+		Paths: store.Paths(), Host: &lib.UiHost{}, Status: &lib.AppRuntime{},
+	}
+	services.Resolver = lib.NewRepositoryResolver(store, sec)
+	return services, state
+}
+
+func waitForFile(t *testing.T, path string) {
+	t.Helper()
+	waitForFilePump(t, nil, path)
+}
+
+func waitForFilePump(t *testing.T, tt *ui.Tester, path string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if tt != nil {
+			tt.Frame()
+		}
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", path)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestExplorerSnapshotSwitchDropsInFlightLoad(t *testing.T) {
+	svc, state := explorerRaceServices(t)
+	if err := os.WriteFile(filepath.Join(state, "nodes-s1"), []byte("{\"path\":\"/data/a.txt\",\"type\":\"file\",\"size\":1}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(state, "nodes-s2"), []byte("{\"path\":\"/data/b.txt\",\"type\":\"file\",\"size\":2}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := NewExplorerPage(svc, nil)
+	p.repoID.Set("r1")
+	p.snapshots = []restic.Snapshot{
+		{ID: "s1", Paths: []string{"/data"}},
+		{ID: "s2", Paths: []string{"/data"}},
+	}
+	p.snapRepo = "r1"
+	p.snapOK = true
+	p.snapID.Set("s1")
+	tt := ui.NewTester(func() {
+		svc.Host.CaptureContext(ui.Current())
+		p.View(svc.Config())
+	}, 1000, 700)
+
+	waitForFile(t, filepath.Join(state, "started-s1"))
+	p.snapID.Set("s2")
+	tt.Frame()
+	waitForFile(t, filepath.Join(state, "started-s2"))
+
+	// The old s1 process may finish now; it must not replace s2's tree.
+	if err := os.WriteFile(filepath.Join(state, "go-s1"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(state, "go-s2"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		tt.Frame()
+		if p.tree != nil && p.tree[""]["b.txt"].name == "b.txt" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("s2 tree did not load; tree=%+v status=%q", p.tree, p.status.Get())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if _, ok := p.tree[""]["a.txt"]; ok {
+		t.Errorf("stale s1 files rendered under s2: %+v", p.tree)
+	}
+	if p.entriesFor != "s2" || p.snapID.Peek() != "s2" {
+		t.Errorf("entriesFor=%q snapID=%q", p.entriesFor, p.snapID.Peek())
+	}
+}
+
+func TestExplorerRepoSwitchDuringLoadEndsOnSelectedSnapshot(t *testing.T) {
+	svc, state := explorerRaceServices(t)
+	if err := os.WriteFile(filepath.Join(state, "nodes-s1"), []byte("{\"path\":\"/data/a.txt\",\"type\":\"file\",\"size\":1}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(state, "nodes-s3"), []byte("{\"path\":\"/data2/c.txt\",\"type\":\"file\",\"size\":3}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snaps := `[{"id":"s3","short_id":"s3","time":"2025-01-01T00:00:00Z","paths":["/data2"]}]`
+	if err := os.WriteFile(filepath.Join(state, "snapshots-repo2"), []byte(snaps), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := NewExplorerPage(svc, nil)
+	p.repoID.Set("r1")
+	p.snapshots = []restic.Snapshot{{ID: "s1", Paths: []string{"/data"}}}
+	p.snapRepo = "r1"
+	p.snapOK = true
+	p.snapID.Set("s1")
+	tt := ui.NewTester(func() {
+		svc.Host.CaptureContext(ui.Current())
+		p.View(svc.Config())
+	}, 1000, 700)
+
+	waitForFile(t, filepath.Join(state, "started-s1"))
+	p.repoID.Set("r2")
+	waitForFilePump(t, tt, filepath.Join(state, "started-s3"))
+	if err := os.WriteFile(filepath.Join(state, "go-s1"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(state, "go-s3"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		tt.Frame()
+		if p.entriesFor == "s3" && p.tree != nil && p.tree[""]["c.txt"].name == "c.txt" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("s3 tree did not load; tree=%+v snap=%q status=%q", p.tree, p.snapID.Peek(), p.status.Get())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if _, ok := p.tree[""]["a.txt"]; ok {
+		t.Errorf("stale r1 files rendered under r2: %+v", p.tree)
 	}
 }
 

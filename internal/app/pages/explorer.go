@@ -55,9 +55,10 @@ type ExplorerPage struct {
 	rootName    string
 	cwd         string
 	fileSel     *ui.Signal[string]
-	entriesFor  string
-	entriesLoad bool
-	entriesGen  int
+	entriesFor    string
+	entriesLoad   bool
+	entriesGen    int
+	entriesCancel context.CancelFunc
 
 	downloading bool
 	status      *ui.Signal[string]
@@ -88,12 +89,7 @@ func (p *ExplorerPage) View(cfg config.Config) {
 		p.bump()
 	})
 	ui.Watch(func() string { return p.snapID.Get() }, func(id, prev string) {
-		if id == "" || id == prev || p.entriesFor == id || p.entriesLoad {
-			return
-		}
-		p.resetTree()
-		p.loadEntries(p.svc.Config())
-		p.bump()
+		p.snapshotChanged(id, prev)
 	})
 
 	p.content(func() {
@@ -173,6 +169,19 @@ func (p *ExplorerPage) Ensure(cfg config.Config) {
 	}
 }
 
+func (p *ExplorerPage) snapshotChanged(id, prev string) {
+	if id == "" || id == prev {
+		return
+	}
+	if p.entriesFor == id {
+		return
+	}
+	p.invalidateEntries()
+	p.status.Set("")
+	p.loadEntries(p.svc.Config())
+	p.bump()
+}
+
 func (p *ExplorerPage) clearSnapshots() {
 	p.snapshots = nil
 	p.snapID.Set("")
@@ -180,11 +189,19 @@ func (p *ExplorerPage) clearSnapshots() {
 	p.snapLoad = false
 	p.snapOK = false
 	p.snapGen++
-	p.resetTree()
-	p.entriesFor = ""
-	p.entriesLoad = false
-	p.entriesGen++
+	p.invalidateEntries()
 	p.status.Set("")
+}
+
+func (p *ExplorerPage) invalidateEntries() {
+	p.entriesGen++
+	if p.entriesCancel != nil {
+		p.entriesCancel()
+		p.entriesCancel = nil
+	}
+	p.entriesLoad = false
+	p.entriesFor = ""
+	p.resetTree()
 }
 
 func (p *ExplorerPage) resetTree() {
@@ -228,8 +245,7 @@ func (p *ExplorerPage) loadSnapshots(repoID string) {
 				p.snapOK = false
 				p.snapshots = nil
 				p.snapID.Set("")
-				p.resetTree()
-				p.entriesFor = ""
+				p.invalidateEntries()
 				p.status.Set("Could not load backups: " + err.Error())
 				p.bump()
 				return
@@ -249,8 +265,8 @@ func (p *ExplorerPage) loadSnapshots(repoID string) {
 			p.status.Set(fmt.Sprintf("%d backup(s).", len(snaps)))
 			if len(snaps) == 0 {
 				p.snapID.Set("")
-				p.resetTree()
-				p.entriesFor = ""
+				p.invalidateEntries()
+				p.status.Set(fmt.Sprintf("%d backup(s).", len(snaps)))
 				p.bump()
 				return
 			}
@@ -260,10 +276,8 @@ func (p *ExplorerPage) loadSnapshots(repoID string) {
 			}
 			if keep != p.snapID.Peek() {
 				p.snapID.Set(keep)
-				p.resetTree()
-				p.entriesFor = ""
-				p.entriesLoad = false
-				p.entriesGen++
+				p.invalidateEntries()
+				p.loadEntries(p.svc.Config())
 			}
 			p.bump()
 			p.loadEntries(p.svc.Config())
@@ -276,7 +290,8 @@ func (p *ExplorerPage) loadEntries(cfg config.Config) {
 	if snapshotID == "" || p.entriesLoad || p.entriesFor == snapshotID {
 		return
 	}
-	repo := cfg.FindRepository(p.repoID.Peek())
+	repoID := p.repoID.Peek()
+	repo := cfg.FindRepository(repoID)
 	if repo == nil {
 		return
 	}
@@ -286,11 +301,12 @@ func (p *ExplorerPage) loadEntries(cfg config.Config) {
 	p.entriesFor = snapshotID
 	p.entriesGen++
 	gen := p.entriesGen
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	p.entriesCancel = cancel
 	p.status.Set("Loading files…")
 	p.bump()
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 		defer cancel()
 		var nodes []restic.Node
 		var err error
@@ -301,9 +317,11 @@ func (p *ExplorerPage) loadEntries(cfg config.Config) {
 			nodes, err = p.svc.Restic.Nodes(ctx, resolved, snapshotID)
 		}
 		p.svc.Host.Update(func() {
-			if gen != p.entriesGen {
+			if gen != p.entriesGen || snapshotID != p.snapID.Peek() ||
+				repoID != p.repoID.Peek() || p.entriesFor != snapshotID {
 				return
 			}
+			p.entriesCancel = nil
 			p.entriesLoad = false
 			if err != nil {
 				p.resetTree()
@@ -347,10 +365,9 @@ func (p *ExplorerPage) snapshotPaths(snapshotID string) []string {
 func (p *ExplorerPage) refresh(cfg config.Config) {
 	p.snapGen++
 	p.snapLoad = false
-	p.entriesGen++
-	p.entriesLoad = false
 	p.snapRepo = ""
-	p.entriesFor = ""
+	p.invalidateEntries()
+	p.status.Set("")
 	p.Ensure(cfg)
 	p.bump()
 }
