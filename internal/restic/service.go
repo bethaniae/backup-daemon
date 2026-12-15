@@ -91,13 +91,101 @@ func (s *Service) Version(ctx context.Context) (string, error) {
 	return strings.TrimSpace(stdout.String()), nil
 }
 
+// RepoState classifies the result of checking a repository.
+type RepoState string
+
+const (
+	RepoStateInitialized    RepoState = "initialized"
+	RepoStateNotInitialized RepoState = "not_initialized"
+	RepoStateAuth           RepoState = "auth_error"
+	RepoStateUnreachable    RepoState = "unreachable"
+	RepoStateError          RepoState = "error"
+)
+
+// RepoCheck is the classified result of checking whether a repository exists.
+type RepoCheck struct {
+	State   RepoState
+	Message string
+}
+
+// Err returns a non-nil error for any state other than initialized.
+func (c RepoCheck) Err() error {
+	if c.State == RepoStateInitialized {
+		return nil
+	}
+	return errors.New(c.Message)
+}
+
+// CheckRepository probes a repository and classifies failures instead of
+// collapsing them into a bool.
+func (s *Service) CheckRepository(ctx context.Context, repo Repository) RepoCheck {
+	cmd, _ := s.command(ctx, repo, "snapshots", "--json", "--last", "1")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := runCommand(cmd); err != nil {
+		if ctx.Err() != nil {
+			return RepoCheck{State: RepoStateError, Message: ctx.Err().Error()}
+		}
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		return RepoCheck{State: classifyRepositoryError(msg), Message: msg}
+	}
+	return RepoCheck{State: RepoStateInitialized}
+}
+
+func classifyRepositoryError(message string) RepoState {
+	lower := strings.ToLower(message)
+	if containsAny(lower,
+		"wrong password", "no key found", "invalid password", "bad password",
+		"password is incorrect", "authentication failed", "authentication required",
+		"unauthorized", "forbidden", "access denied", "permission denied (publickey)",
+	) {
+		return RepoStateAuth
+	}
+	if containsAny(lower,
+		"connection refused", "connection reset", "connection timed out", "i/o timeout",
+		"no such host", "network is unreachable", "host is unreachable", "dial tcp",
+		"tls:", "x509:", "certificate", "tls handshake", "handshake failed",
+		"server misbehaving", "temporary failure in name resolution", "proxyconnect",
+		"unexpected eof", "ssh: connect",
+	) {
+		return RepoStateUnreachable
+	}
+	if containsAny(lower,
+		"unable to open config file", "repository does not exist", "does not exist",
+		"no such file or directory", "specified key does not exist", "404 not found",
+		"is there a repository", "not initialized",
+	) {
+		return RepoStateNotInitialized
+	}
+	return RepoStateError
+}
+
+func containsAny(s string, needles ...string) bool {
+	for _, needle := range needles {
+		if strings.Contains(s, needle) {
+			return true
+		}
+	}
+	return false
+}
+
 // Init initializes a repository without ever overwriting an existing one.
 func (s *Service) Init(ctx context.Context, repo Repository) (InitResult, error) {
 	if strings.TrimSpace(repo.Location) == "" || strings.TrimSpace(repo.Password) == "" {
 		return InitResult{}, errors.New("source location and password are required")
 	}
-	if s.IsInitialized(ctx, repo) {
+	check := s.CheckRepository(ctx, repo)
+	switch check.State {
+	case RepoStateInitialized:
 		return InitResult{Success: true, AlreadyExists: true, Message: "A source already exists at this location. Nothing was changed."}, nil
+	case RepoStateNotInitialized:
+		// Only initialize after confirming the repository is absent. Auth,
+		// network and TLS errors must be shown without attempting init.
+	default:
+		return InitResult{Success: false, Message: check.Message}, check.Err()
 	}
 	if _, err := s.output(ctx, repo, "init"); err != nil {
 		return InitResult{Success: false, Message: err.Error()}, err
@@ -105,10 +193,10 @@ func (s *Service) Init(ctx context.Context, repo Repository) (InitResult, error)
 	return InitResult{Success: true, Message: "Source initialized."}, nil
 }
 
-// IsInitialized reports whether a repository already exists.
+// IsInitialized reports whether a repository already exists. Prefer
+// CheckRepository when the failure reason matters.
 func (s *Service) IsInitialized(ctx context.Context, repo Repository) bool {
-	out, err := s.output(ctx, repo, "snapshots", "--json", "--last", "1")
-	return err == nil && out != nil
+	return s.CheckRepository(ctx, repo).State == RepoStateInitialized
 }
 
 // Snapshots lists the repository's snapshots.

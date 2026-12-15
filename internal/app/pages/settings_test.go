@@ -123,6 +123,7 @@ echo "restic $base"
 			t.Errorf("stale probe overwrote status: %q", got)
 		}
 	})
+	svc.StopWork(2 * time.Second)
 }
 
 func TestSaveSettingsReprobesRestic(t *testing.T) {
@@ -146,4 +147,5 @@ func TestSaveSettingsReprobesRestic(t *testing.T) {
 	if got := p.editor.Status.Get(); got != "Settings saved." {
 		t.Errorf("status = %q", got)
 	}
+	svc.StopWork(2 * time.Second)
 }

@@ -426,13 +426,13 @@ func (p *SourcesPage) testRepo() {
 	p.bump()
 	go func() {
 		defer cancel()
-		ok := false
+		var check restic.RepoCheck
 		var err error
 		resolved, rerr := p.svc.Resolver.ResolveDraft(repo)
 		if rerr != nil {
 			err = rerr
 		} else {
-			ok = p.svc.Restic.IsInitialized(ctx, resolved)
+			check = p.svc.Restic.CheckRepository(ctx, resolved)
 		}
 		p.svc.Host.Update(func() {
 			p.withCurrentOp(seq, gen, func() {
@@ -440,10 +440,16 @@ func (p *SourcesPage) testRepo() {
 				switch {
 				case err != nil:
 					e.Status.Set("Error: " + err.Error())
-				case ok:
+				case check.State == restic.RepoStateInitialized:
 					e.Status.Set("Connection OK (source exists).")
-				default:
+				case check.State == restic.RepoStateNotInitialized:
 					e.Status.Set("Source not found. Use Initialize source to create it.")
+				case check.State == restic.RepoStateAuth:
+					e.Status.Set("Authentication failed: " + check.Message)
+				case check.State == restic.RepoStateUnreachable:
+					e.Status.Set("Connection failed: " + check.Message)
+				default:
+					e.Status.Set("Test failed: " + check.Message)
 				}
 				p.bump()
 			})

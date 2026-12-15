@@ -341,3 +341,73 @@ exit 1`)
 		t.Fatalf("cancel err = %v", err)
 	}
 }
+
+func TestCheckRepositoryClassifiesErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want RepoState
+	}{
+		{"existing", `echo '[]'`, RepoStateInitialized},
+		{"missing local", `echo 'Fatal: unable to open config file: Stat: stat /repo/config: no such file or directory' >&2
+exit 1`, RepoStateNotInitialized},
+		{"missing remote", `echo 'Fatal: unable to open config file: 404 Not Found' >&2
+exit 1`, RepoStateNotInitialized},
+		{"bad password", `echo 'Fatal: wrong password or no key found' >&2
+exit 1`, RepoStateAuth},
+		{"rest auth", `echo 'Fatal: unable to open config file: 401 Unauthorized' >&2
+exit 1`, RepoStateAuth},
+		{"connection refused", `echo 'Fatal: unable to open config file: Get "http://127.0.0.1:18080/repo/config": dial tcp 127.0.0.1:18080: connect: connection refused' >&2
+exit 1`, RepoStateUnreachable},
+		{"tls", `echo 'Fatal: unable to open config file: Get "https://restic.example.com/repo/config": tls: failed to verify certificate: x509: certificate signed by unknown authority' >&2
+exit 1`, RepoStateUnreachable},
+		{"other", `echo 'Fatal: unexpected repository failure' >&2
+exit 1`, RepoStateError},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := fakeRestic(t, tt.body)
+			check := svc.CheckRepository(context.Background(), Repository{Location: "/repo"})
+			if check.State != tt.want {
+				t.Fatalf("state = %q, message %q, want %q", check.State, check.Message, tt.want)
+			}
+			if tt.want != RepoStateInitialized && check.Message == "" {
+				t.Error("failure had an empty message")
+			}
+		})
+	}
+}
+
+func TestInitDoesNotRunAfterAuthOrConnectionError(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		stderr string
+	}{
+		{"auth", "Fatal: wrong password or no key found"},
+		{"connection", "Fatal: unable to open config file: dial tcp 127.0.0.1:18080: connect: connection refused"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			capture := filepath.Join(dir, "args")
+			svc := fakeRestic(t, `printf '%s\n' "$*" >> "$CAPTURE"
+case "$1" in
+  snapshots) echo '`+tc.stderr+`' >&2; exit 1;;
+  init) echo "created restic repository";;
+esac`)
+			svc.ParentEnv = append(os.Environ(), "CAPTURE="+capture)
+			_, err := svc.Init(context.Background(), Repository{Location: "/repo", Password: "pw"})
+			if err == nil {
+				t.Fatal("expected Init to fail")
+			}
+			data, err := os.ReadFile(capture)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+				if strings.HasPrefix(line, "init") {
+					t.Fatalf("init ran after %s error:\n%s", tc.name, data)
+				}
+			}
+		})
+	}
+}
