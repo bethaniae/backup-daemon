@@ -49,12 +49,18 @@ func newSettingsEditor() settingsEditor {
 // SettingsPage owns the Settings screen editor. All fields are
 // main-thread-only.
 type SettingsPage struct {
-	svc    *lib.Services
-	editor settingsEditor
+	svc      *lib.Services
+	editor   settingsEditor
+	probeGen int
+	// setOpenAtLogin is overridable in tests; production uses MyGo.
+	setOpenAtLogin func(bool) error
 }
 
 func NewSettingsPage(svc *lib.Services) *SettingsPage {
-	return &SettingsPage{svc: svc, editor: newSettingsEditor()}
+	return &SettingsPage{
+		svc: svc, editor: newSettingsEditor(),
+		setOpenAtLogin: mygo.App.SetOpenAtLogin,
+	}
 }
 
 func (p *SettingsPage) View(cfg config.Config) {
@@ -183,22 +189,35 @@ func (p *SettingsPage) Ensure(cfg config.Config) {
 	e.Ducky.Set(settings.ActivateDucky)
 	e.ResticVersion.Set("")
 	e.Loaded = true
-	p.loadResticVersion()
+	p.loadResticVersion(false)
 }
 
-func (p *SettingsPage) loadResticVersion() {
+// loadResticVersion probes the configured restic binary. Only the latest
+// probe may update the editor; reportStatus also sets the test status line.
+func (p *SettingsPage) loadResticVersion(reportStatus bool) {
 	e := &p.editor
 	path := e.ResticPath.Get()
+	p.probeGen++
+	gen := p.probeGen
 	p.svc.Go(func() {
 		ctx, cancel := context.WithTimeout(p.svc.Context(), 20*time.Second)
 		defer cancel()
 		svc := restic.New(path, p.svc.Paths.ResticCache)
 		version, err := svc.Version(ctx)
 		p.svc.Host.Update(func() {
+			if gen != p.probeGen {
+				return
+			}
 			if err != nil {
 				e.ResticVersion.Set("Not found: " + err.Error())
-			} else {
-				e.ResticVersion.Set(version)
+				if reportStatus {
+					e.Status.Set("restic test failed: " + err.Error())
+				}
+				return
+			}
+			e.ResticVersion.Set(version)
+			if reportStatus {
+				e.Status.Set("restic found: " + version)
 			}
 		})
 	})
@@ -206,7 +225,7 @@ func (p *SettingsPage) loadResticVersion() {
 
 func (p *SettingsPage) testResticPath() {
 	p.editor.Status.Set("Checking restic…")
-	p.loadResticVersion()
+	p.loadResticVersion(true)
 }
 
 func (p *SettingsPage) saveSettings() {
@@ -240,11 +259,16 @@ func (p *SettingsPage) saveSettings() {
 		return
 	}
 	p.svc.Notifier.SetEnabled(e.Notifications.Get())
-	if err := mygo.App.SetOpenAtLogin(e.StartWithOS.Get()); err != nil {
+	setOpenAtLogin := p.setOpenAtLogin
+	if setOpenAtLogin == nil {
+		setOpenAtLogin = mygo.App.SetOpenAtLogin
+	}
+	if err := setOpenAtLogin(e.StartWithOS.Get()); err != nil {
 		e.Status.Set("Saved, but start at login could not be changed: " + err.Error())
 	} else {
 		e.Status.Set("Settings saved.")
 	}
 	p.svc.ConfigChanged()
-	p.loadResticVersion()
+	p.svc.ProbeRestic()
+	p.loadResticVersion(false)
 }

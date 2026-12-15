@@ -53,6 +53,9 @@ func testApp(t *testing.T) *App {
 	a.backups = pages.NewBackupsPage(a.Services)
 	a.explorer = pages.NewExplorerPage(a.Services, a.sources.SelectedID)
 	a.settings = pages.NewSettingsPage(a.Services)
+	a.SetResticProber(func() {
+		a.Services.Go(a.checkRestic)
+	})
 	return a
 }
 

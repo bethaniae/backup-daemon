@@ -31,6 +31,9 @@ type AppRuntime struct {
 	resticVersion  string
 	status         string
 	keyringWarning string
+
+	statusSeq uint64
+	probeSeq  uint64
 }
 
 // RunningJob is one job currently backing up.
@@ -56,6 +59,22 @@ type RuntimeState struct {
 	ResticVersion  string
 	Status         string
 	KeyringWarning string
+}
+
+// ResticProbe identifies one restic version probe. A probe result only
+// updates the runtime status if no newer probe started and no newer status
+// event (such as a finished backup) occurred since the probe began.
+type ResticProbe struct {
+	probe  uint64
+	status uint64
+}
+
+// BeginResticProbe registers a probe and returns its token.
+func (r *AppRuntime) BeginResticProbe() ResticProbe {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.probeSeq++
+	return ResticProbe{probe: r.probeSeq, status: r.statusSeq}
 }
 
 // Started records that a job began.
@@ -103,6 +122,7 @@ func (r *AppRuntime) Finished(entry scheduler.RunEntry) {
 		r.recent = r.recent[len(r.recent)-200:]
 	}
 	r.removeRunningLocked(entry.JobID)
+	r.statusSeq++
 	if entry.Success {
 		r.status = fmt.Sprintf("Last backup: %s (%s)", entry.JobName, entry.TimestampUTC.In(time.Local).Format("Jan 2, 15:04"))
 	} else {
@@ -135,18 +155,31 @@ func (r *AppRuntime) removeRunningLocked(jobID string) {
 	r.runningOrder = kept
 }
 
-// ResticChecked records the result of probing the restic binary.
-func (r *AppRuntime) ResticChecked(version string, err error) {
+// ResticChecked records the result of probing the restic binary. A stale
+// probe (one superseded by a newer probe) is ignored; a probe that began
+// before a newer backup status still updates the restic fields but leaves
+// the newer status alone.
+func (r *AppRuntime) ResticChecked(probe ResticProbe, version string, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if probe.probe != 0 && probe.probe != r.probeSeq {
+		return
+	}
 	if err != nil {
 		r.resticMissing = true
 		r.resticVersion = ""
+	} else {
+		r.resticMissing = false
+		r.resticVersion = version
+	}
+	if probe.probe != 0 && probe.status < r.statusSeq {
+		return
+	}
+	r.statusSeq++
+	if err != nil {
 		r.status = "restic not found — set its path in Settings."
 		return
 	}
-	r.resticMissing = false
-	r.resticVersion = version
 	r.status = "Everything is up to date."
 }
 

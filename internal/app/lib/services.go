@@ -46,6 +46,10 @@ type Services struct {
 	// onConfigChanged tells the shell that config.json changed, so views
 	// that read the whole config can be made again from the new snapshot.
 	onConfigChanged func()
+
+	// resticProber lets Settings ask the shell to probe the restic binary
+	// again and update the shared runtime state.
+	resticProber func()
 }
 
 func (s *Services) Config() config.Config { return s.Store.Snapshot() }
@@ -58,6 +62,17 @@ func (s *Services) SetConfigChanged(fn func()) { s.onConfigChanged = fn }
 func (s *Services) ConfigChanged() {
 	if s != nil && s.onConfigChanged != nil {
 		s.onConfigChanged()
+	}
+}
+
+// SetResticProber registers the shell's hook for re-probing restic.
+func (s *Services) SetResticProber(fn func()) { s.resticProber = fn }
+
+// ProbeRestic asks the shell to probe the restic binary again, if a shell is
+// attached.
+func (s *Services) ProbeRestic() {
+	if s != nil && s.resticProber != nil {
+		s.resticProber()
 	}
 }
 

@@ -2,7 +2,9 @@ package app
 
 import (
 	"context"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -150,4 +152,31 @@ func TestNormalizeLocation(t *testing.T) {
 	if lib.IsValidRepositoryLocation("  ") {
 		t.Error("empty location accepted")
 	}
+}
+
+func TestResticProberUpdatesRuntimeState(t *testing.T) {
+	a := testApp(t)
+	a.Restic = restic.New(filepath.Join(t.TempDir(), "missing-restic"), t.TempDir())
+	a.checkRestic()
+	if !a.Status.Snapshot().ResticMissing {
+		t.Fatal("missing restic not recorded")
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture")
+	}
+	dir := t.TempDir()
+	script := filepath.Join(dir, "restic")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho 'restic 8.8.8'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	a.Restic.SetBinary(script)
+	a.Services.ProbeRestic()
+	waitFor(t, func() bool {
+		s := a.Status.Snapshot()
+		return !s.ResticMissing && s.ResticVersion == "restic 8.8.8"
+	})
+	if got := a.Status.Snapshot().Status; got != "Everything is up to date." {
+		t.Errorf("status = %q", got)
+	}
+	a.Stop()
 }

@@ -134,3 +134,48 @@ func TestRuntimeHandlesConcurrentStartProgressFinish(t *testing.T) {
 		t.Fatalf("state after concurrent finishes = %+v", state)
 	}
 }
+
+func TestRuntimeLateResticProbeDoesNotOverwriteBackupStatus(t *testing.T) {
+	r := &AppRuntime{}
+	oldProbe := r.BeginResticProbe()
+	r.Finished(scheduler.RunEntry{
+		TimestampUTC: time.Now(), JobID: "j1", JobName: "Daily",
+		RepositoryName: "Repo", Success: true, Detail: "Backup completed.",
+	})
+	r.ResticChecked(oldProbe, "restic 0.18.1", nil)
+	state := r.Snapshot()
+	if !strings.Contains(state.Status, "Last backup:") {
+		t.Fatalf("late probe overwrote backup status: %q", state.Status)
+	}
+	if state.ResticVersion != "restic 0.18.1" || state.ResticMissing {
+		t.Errorf("restic fields not updated: %+v", state)
+	}
+
+	freshProbe := r.BeginResticProbe()
+	r.ResticChecked(freshProbe, "restic 0.18.1", nil)
+	if state = r.Snapshot(); state.Status != "Everything is up to date." {
+		t.Errorf("fresh probe status = %q", state.Status)
+	}
+
+	// A probe superseded by another probe is ignored completely.
+	stale := r.BeginResticProbe()
+	latest := r.BeginResticProbe()
+	r.ResticChecked(stale, "old version", nil)
+	if state = r.Snapshot(); state.ResticVersion != "restic 0.18.1" {
+		t.Errorf("stale probe changed restic version: %+v", state)
+	}
+	r.ResticChecked(latest, "", errMissingRestic)
+	state = r.Snapshot()
+	if !state.ResticMissing || state.ResticVersion != "" {
+		t.Errorf("latest failure not recorded: %+v", state)
+	}
+	if state.Status != "restic not found — set its path in Settings." {
+		t.Errorf("failure status = %q", state.Status)
+	}
+}
+
+var errMissingRestic = &probeError{"missing"}
+
+type probeError struct{ s string }
+
+func (e *probeError) Error() string { return e.s }

@@ -113,6 +113,9 @@ func New(log *slog.Logger) (*App, error) {
 		a.configRev.Update(func(v int) int { return v + 1 })
 		a.status.Set(a.Status.Snapshot())
 	})
+	a.SetResticProber(func() {
+		a.Services.Go(a.checkRestic)
+	})
 	return a, nil
 }
 
@@ -227,8 +230,9 @@ func trayToolTip(state lib.RuntimeState) string {
 // --- restic plumbing -----------------------------------------------------
 
 func (a *App) checkRestic() {
+	probe := a.Status.BeginResticProbe()
 	version, err := a.Restic.Version(a.context())
-	a.Status.ResticChecked(version, err)
+	a.Status.ResticChecked(probe, version, err)
 	a.publishStatus()
 }
 
