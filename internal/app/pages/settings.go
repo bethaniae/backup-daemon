@@ -28,6 +28,7 @@ type settingsEditor struct {
 	StartHidden    *ui.Signal[bool]
 	Notifications  *ui.Signal[bool]
 	StartWithOS    *ui.Signal[bool]
+	StrictSFTP     *ui.Signal[bool]
 	Ducky          *ui.Signal[bool]
 	Status         *ui.Signal[string]
 }
@@ -43,6 +44,7 @@ func newSettingsEditor() settingsEditor {
 		StartHidden:    newSignal(false),
 		Notifications:  newSignal(false),
 		StartWithOS:    newSignal(false),
+		StrictSFTP:     newSignal(false),
 		Ducky:          newSignal(false),
 		Status:         newSignal(""),
 	}
@@ -55,13 +57,15 @@ type SettingsPage struct {
 	editor   settingsEditor
 	probeGen int
 	// setOpenAtLogin is overridable in tests; production uses MyGo.
-	setOpenAtLogin func(bool) error
+	setOpenAtLogin   func(bool) error
+	confirmBackupDel *ui.Signal[bool]
 }
 
 func NewSettingsPage(svc *lib.Services) *SettingsPage {
 	return &SettingsPage{
 		svc: svc, editor: newSettingsEditor(),
-		setOpenAtLogin: mygo.App.SetOpenAtLogin,
+		setOpenAtLogin:   mygo.App.SetOpenAtLogin,
+		confirmBackupDel: newSignal(false),
 	}
 }
 
@@ -131,6 +135,7 @@ func (p *SettingsPage) View(cfg config.Config) {
 						ui.Checkbox(e.StartHidden, "Only launch in the system tray (don't open a window on start)")
 						ui.Checkbox(e.Notifications, "Show notifications")
 						ui.Checkbox(e.StartWithOS, "Start Backup Manager when I log in")
+						ui.Checkbox(e.StrictSFTP, "Verify SSH host keys for sftp: sources (use known_hosts; fail instead of prompting)")
 						ui.Checkbox(e.Ducky, "Activate Ducky")
 						ui.Row().Style(styles.ControlRow).Children(func() {
 							ui.Spacer()
@@ -146,6 +151,16 @@ func (p *SettingsPage) View(cfg config.Config) {
 						}
 						for _, warning := range p.svc.Store.Warnings() {
 							components.ErrorText(warning)
+						}
+						if p.svc.Store.HasLegacyBackup() {
+							ui.Row().Style(styles.ControlRow).Children(func() {
+								components.Muted("config.pre-go.json may still contain plaintext passwords from the previous app.")
+								ui.Button("Delete old config backup").OnClick(func() {
+									if p.confirmBackupDel != nil {
+										p.confirmBackupDel.Set(true)
+									}
+								})
+							})
 						}
 					})
 				})
@@ -164,6 +179,12 @@ func (p *SettingsPage) View(cfg config.Config) {
 			})
 		})
 	})
+	if p.confirmBackupDel != nil {
+		ui.AlertDialog(p.confirmBackupDel, "Delete the old config backup?",
+			"This permanently removes config.pre-go.json, which may contain plaintext passwords from the previous app.",
+			ui.AlertButton{Label: "Cancel"},
+			ui.AlertButton{Label: "Delete", Destructive: true, OnClick: p.DeleteLegacyBackup})
+	}
 }
 
 func (p *SettingsPage) Ensure(cfg config.Config) {
@@ -197,6 +218,7 @@ func (p *SettingsPage) Ensure(cfg config.Config) {
 	e.StartHidden.Set(settings.StartHidden)
 	e.Notifications.Set(settings.NotificationsEnabled)
 	e.StartWithOS.Set(settings.StartWithOS)
+	e.StrictSFTP.Set(settings.StrictSFTPHostKeys)
 	e.Ducky.Set(settings.ActivateDucky)
 	e.ResticVersion.Set("")
 	e.Loaded = true
@@ -278,6 +300,7 @@ func (p *SettingsPage) saveSettings() {
 		settings.StartHidden = e.StartHidden.Get()
 		settings.NotificationsEnabled = e.Notifications.Get()
 		settings.StartWithOS = e.StartWithOS.Get()
+		settings.StrictSFTPHostKeys = e.StrictSFTP.Get()
 		settings.ActivateDucky = e.Ducky.Get()
 		settings.RESTURL = restURL
 		settings.RestUsername = restUser
@@ -294,6 +317,7 @@ func (p *SettingsPage) saveSettings() {
 		return
 	}
 	p.svc.Notifier.SetEnabled(e.Notifications.Get())
+	p.svc.Restic.SetStrictSFTPHostKeys(e.StrictSFTP.Get())
 	setOpenAtLogin := p.setOpenAtLogin
 	if setOpenAtLogin == nil {
 		setOpenAtLogin = mygo.App.SetOpenAtLogin
@@ -306,4 +330,17 @@ func (p *SettingsPage) saveSettings() {
 	p.svc.ConfigChanged()
 	p.svc.ProbeRestic()
 	p.loadResticVersion(false)
+}
+
+// DeleteLegacyBackup removes config.pre-go.json after user confirmation.
+func (p *SettingsPage) DeleteLegacyBackup() {
+	if p.confirmBackupDel != nil {
+		p.confirmBackupDel.Set(false)
+	}
+	if err := p.svc.Store.RemoveLegacyBackup(); err != nil {
+		p.editor.Status.Set("Could not delete old config backup: " + err.Error())
+		return
+	}
+	p.editor.Status.Set("Old config backup deleted.")
+	p.svc.ConfigChanged()
 }

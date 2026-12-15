@@ -666,6 +666,9 @@ Flow:
 Rollback note: if the old C# app is restored after the password is blanked, the
 user must re-enter the password. Keep `config.pre-go.json` for reference, but do
 not leave plaintext passwords in the active config longer than necessary.
+The pre-Go copy is created with mode `0600`, never overwritten, and the app
+warns while it still contains plaintext secrets. Settings offers a confirmed
+delete action once migration has been verified.
 
 #### Backend fields
 
@@ -692,7 +695,10 @@ Host keys are ignored outright (`StrictHostKeyChecking=no`, known-hosts files
 pointed at the null device) and connections fail fast (`ConnectTimeout`,
 `ConnectionAttempts`, server-alive probes): both ends are the user's own
 machines, the address may change, and nothing may prompt. This keeps old
-configs working without reintroducing in-app host-key management.
+configs working without reintroducing in-app host-key management. The Settings
+option "Verify SSH host keys for sftp: sources" opts into
+`StrictHostKeyChecking=yes` with normal `known_hosts` while keeping
+`BatchMode=yes`, so headless runs still fail rather than prompt.
 
 ### 7.2 Restic wrapper
 

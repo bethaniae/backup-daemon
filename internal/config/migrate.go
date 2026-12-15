@@ -65,6 +65,11 @@ func ApplyRESTCredentials(repoID, location, username, password string, secrets S
 			newPassword = creds.Password
 		}
 		update.Changed = true
+	} else if restic.HasEmbeddedCredentials(update.Location) {
+		// Never keep a malformed credential-bearing URL in config or pass it
+		// to restic/error text. Strip the userinfo so the user can fix it.
+		update.Location = restic.RedactLocation(update.Location)
+		update.Changed = true
 	}
 	if newPassword == "" {
 		return update

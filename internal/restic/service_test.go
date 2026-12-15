@@ -65,6 +65,46 @@ func TestNormalizeLocationVariants(t *testing.T) {
 	}
 }
 
+func TestParseRESTCredentialsRedactsErrors(t *testing.T) {
+	inputs := []string{
+		"rest:https://alice:secret@example.com:bad port/repo/",
+		"https://alice:secret@example.com/repo/",
+		"rest:https://alice:secret@example.com/repo/%zz",
+	}
+	for _, in := range inputs {
+		_, err := ParseRESTCredentials(in)
+		if err == nil {
+			t.Errorf("ParseRESTCredentials(%q) unexpectedly succeeded", in)
+			continue
+		}
+		if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "alice") {
+			t.Errorf("error leaked credentials for %q: %v", in, err)
+		}
+	}
+}
+
+func TestBuildCmdArgsRedactsMalformedCredentialURL(t *testing.T) {
+	malformed := "rest:https://alice:secret@example.com:bad port/repo/"
+	env, _ := buildCmdArgs(Repository{Location: malformed}, "", []string{"PATH=/bin"})
+	got := value(env, "RESTIC_REPOSITORY")
+	if strings.Contains(got, "secret") || strings.Contains(got, "alice") {
+		t.Errorf("RESTIC_REPOSITORY leaked credentials: %q", got)
+	}
+}
+
+func TestBuildCmdArgsStrictSFTP(t *testing.T) {
+	_, global := buildCmdArgsWithSFTP(Repository{Location: "sftp:user@host:/repo"}, "", []string{"PATH=/bin"}, true)
+	joined := strings.Join(global, " ")
+	for _, want := range []string{"-oStrictHostKeyChecking=yes", "-oBatchMode=yes", "-oConnectTimeout=10"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("strict sftp options missing %q: %s", want, joined)
+		}
+	}
+	if strings.Contains(joined, "KnownHostsFile="+os.DevNull) || strings.Contains(joined, "StrictHostKeyChecking=no") {
+		t.Errorf("strict sftp options still disable host checking: %s", joined)
+	}
+}
+
 func TestBuildCmdArgsREST(t *testing.T) {
 	repo := Repository{
 		Location: "rest:https://urluser:urlpass@example.com/repo/",

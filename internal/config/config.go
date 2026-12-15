@@ -54,6 +54,7 @@ type Settings struct {
 	ActivateDucky        bool    `json:"ActivateDucky"`
 	NotificationsEnabled bool    `json:"NotificationsEnabled"`
 	AutoAcceptNewHosts   bool    `json:"AutoAcceptNewHosts"`
+	StrictSFTPHostKeys   bool    `json:"StrictSftpHostKeys,omitempty"`
 	DownloadFolder       *string `json:"DownloadFolder"`
 	// RESTURL is a convenience prefix used when adding new sources.
 	RESTURL      string `json:"RestURL,omitempty"`

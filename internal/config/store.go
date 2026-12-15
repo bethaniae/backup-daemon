@@ -7,8 +7,11 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/bethaniae/backup-daemon/internal/restic"
 )
 
 // ErrSecretNotFound means no secret is stored under a key.
@@ -82,11 +85,24 @@ func Open(dir string, secrets SecretStore, log *slog.Logger) (*Store, error) {
 	}
 
 	// Preserve the config from before the Go app first touched it. The
-	// backup is written once and never overwritten.
+	// backup is written once and never overwritten, always with 0600.
 	if _, statErr := os.Stat(paths.Backup); errors.Is(statErr, os.ErrNotExist) {
-		if writeErr := os.WriteFile(paths.Backup, data, 0o600); writeErr != nil {
+		f, writeErr := os.OpenFile(paths.Backup, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if writeErr != nil && !errors.Is(writeErr, os.ErrExist) {
 			s.warn("Could not preserve the old config at %s: %v", paths.Backup, writeErr)
+		} else if writeErr == nil {
+			if _, err := f.Write(data); err != nil {
+				s.warn("Could not write the old config at %s: %v", paths.Backup, err)
+			}
+			_ = f.Close()
 		}
+	} else if statErr == nil {
+		if chmodErr := os.Chmod(paths.Backup, 0o600); chmodErr != nil {
+			s.warn("Could not restrict permissions on %s: %v", paths.Backup, chmodErr)
+		}
+	}
+	if backupData, readErr := os.ReadFile(paths.Backup); readErr == nil && configContainsSecrets(backupData) {
+		s.warn("The old config backup at %s contains the plaintext passwords from the previous app. Delete it from Settings after confirming migration works.", paths.Backup)
 	}
 
 	changed := corrupted
@@ -155,6 +171,56 @@ func (s *Store) Warnings() []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return append([]string(nil), s.warnings...)
+}
+
+// HasLegacyBackup reports whether config.pre-go.json still exists.
+func (s *Store) HasLegacyBackup() bool {
+	_, err := os.Stat(s.paths.Backup)
+	return err == nil
+}
+
+// RemoveLegacyBackup deletes the pre-Go config copy (which may contain
+// plaintext passwords) after the user has confirmed migration works.
+func (s *Store) RemoveLegacyBackup() error {
+	if err := os.Remove(s.paths.Backup); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove %s: %w", s.paths.Backup, err)
+	}
+	s.mu.Lock()
+	kept := s.warnings[:0]
+	for _, w := range s.warnings {
+		if strings.Contains(w, s.paths.Backup) {
+			continue
+		}
+		kept = append(kept, w)
+	}
+	s.warnings = kept
+	s.mu.Unlock()
+	return nil
+}
+
+// configContainsSecrets reports whether a config document (normally the
+// pre-Go backup) still carries plaintext passwords or embedded URL
+// credentials.
+func configContainsSecrets(data []byte) bool {
+	var raw struct {
+		Repositories []struct {
+			Password     string `json:"Password"`
+			RestPassword string `json:"RestPassword"`
+			Location     string `json:"Location"`
+		} `json:"Repositories"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return false
+	}
+	for _, repo := range raw.Repositories {
+		if repo.Password != "" || repo.RestPassword != "" {
+			return true
+		}
+		if restic.HasEmbeddedCredentials(repo.Location) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Store) warn(format string, args ...any) {

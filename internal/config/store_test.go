@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -266,6 +267,16 @@ func TestResolveRESTPasswordKeyringError(t *testing.T) {
 	}
 }
 
+func TestApplyRESTCredentialsStripsMalformedCredentialURL(t *testing.T) {
+	got := ApplyRESTCredentials("r1", "rest:https://alice:secret@example.com:bad port/repo/", "", "", &fakeSecrets{})
+	if strings.Contains(got.Location, "alice") || strings.Contains(got.Location, "secret") {
+		t.Fatalf("malformed credential URL retained credentials: %+v", got)
+	}
+	if !strings.Contains(got.Location, "example.com") {
+		t.Errorf("location lost host: %q", got.Location)
+	}
+}
+
 func TestApplyRESTCredentialsClearsStaleSecretOnSetFailure(t *testing.T) {
 	writeErr := errors.New("keyring write denied")
 	sec := &fakeSecrets{m: map[string]string{RepoRESTPasswordKey("r1"): "old"}, setErr: writeErr}
@@ -399,6 +410,77 @@ func TestOpenToleratesMalformedJobTimeAlongsideValidData(t *testing.T) {
 	}
 	if len(store.Warnings()) == 0 {
 		t.Error("expected a warning about the invalid job time")
+	}
+}
+
+func TestPreGoBackupWarnsRetainsAndCanBeRemoved(t *testing.T) {
+	dir := t.TempDir()
+	writeFixture(t, dir)
+	store, err := Open(dir, &fakeSecrets{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backup := filepath.Join(dir, "config.pre-go.json")
+	if _, err := os.Stat(backup); err != nil {
+		t.Fatalf("pre-go backup missing: %v", err)
+	}
+	foundWarning := false
+	for _, w := range store.Warnings() {
+		if strings.Contains(w, "plaintext passwords") && strings.Contains(w, "config.pre-go.json") {
+			foundWarning = true
+		}
+	}
+	if !foundWarning {
+		t.Errorf("expected warning about plaintext passwords in pre-go backup: %v", store.Warnings())
+	}
+	if !store.HasLegacyBackup() {
+		t.Error("HasLegacyBackup = false")
+	}
+	if err := store.RemoveLegacyBackup(); err != nil {
+		t.Fatal(err)
+	}
+	if store.HasLegacyBackup() {
+		t.Error("backup still exists after RemoveLegacyBackup")
+	}
+	if _, err := os.Stat(backup); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("backup file still present: %v", err)
+	}
+	for _, w := range store.Warnings() {
+		if strings.Contains(w, "config.pre-go.json") {
+			t.Errorf("legacy warning remained after removal: %v", w)
+		}
+	}
+}
+
+func TestPreGoBackupIsPrivateAndNotOverwritten(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX file modes")
+	}
+	dir := t.TempDir()
+	backup := filepath.Join(dir, "config.pre-go.json")
+	if err := os.WriteFile(backup, []byte(`{"Repositories":[{"Id":"old","Password":"pw"}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"Repositories":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := Open(dir, &fakeSecrets{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(backup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mode := info.Mode().Perm(); mode != 0o600 {
+		t.Errorf("backup mode = %o, want 600", mode)
+	}
+	data, _ := os.ReadFile(backup)
+	if !strings.Contains(string(data), `"Id":"old"`) {
+		t.Errorf("existing backup was overwritten: %s", data)
+	}
+	if len(store.Warnings()) == 0 {
+		t.Error("expected a warning for the existing plaintext backup")
 	}
 }
 

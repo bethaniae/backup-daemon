@@ -166,6 +166,32 @@ func TestSaveSettingsNormalizesAndTrimsPathsAndURL(t *testing.T) {
 	svc.StopWork(2 * time.Second)
 }
 
+func TestDeleteLegacyBackupFromSettings(t *testing.T) {
+	p, svc := settingsActionServices(t)
+	backup := svc.Paths.Backup
+	if err := os.WriteFile(backup, []byte(`{"Repositories":[{"Password":"pw"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p.DeleteLegacyBackup()
+	if _, err := os.Stat(backup); !os.IsNotExist(err) {
+		t.Fatalf("backup still exists: %v", err)
+	}
+	if got := p.editor.Status.Get(); got != "Old config backup deleted." {
+		t.Errorf("status = %q", got)
+	}
+}
+
+func TestSaveSettingsPersistsStrictSFTP(t *testing.T) {
+	p, svc := settingsActionServices(t)
+	p.setOpenAtLogin = func(bool) error { return nil }
+	p.editor.StrictSFTP.Set(true)
+	p.saveSettings()
+	if !svc.Config().Settings.StrictSFTPHostKeys {
+		t.Error("StrictSFTPHostKeys was not saved")
+	}
+	svc.StopWork(2 * time.Second)
+}
+
 func TestSaveSettingsRejectsMissingCACert(t *testing.T) {
 	p, svc := settingsActionServices(t)
 	p.editor.CACertPath.Set(filepath.Join(t.TempDir(), "missing.pem"))

@@ -76,6 +76,7 @@ func New(log *slog.Logger) (*App, error) {
 	crashlog.ConfigurePath(store.Paths().CrashLog)
 	cfg := store.Snapshot()
 	svc := restic.New(cfg.Settings.ResticPath, store.Paths().ResticCache)
+	svc.SetStrictSFTPHostKeys(cfg.Settings.StrictSFTPHostKeys)
 
 	a := &App{
 		Services: &lib.Services{

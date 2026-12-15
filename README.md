@@ -116,7 +116,7 @@ The Go app deliberately keeps the previous app's data paths:
 | File | Purpose |
 |---|---|
 | `config.json` | Repositories, jobs, settings |
-| `config.pre-go.json` | Copy of the original config from the first Go launch |
+| `config.pre-go.json` | Original config from the first Go launch (may contain plaintext passwords until deleted from Settings) |
 | `app.log` | Diagnostic log |
 | `crash.log` | Panics with stack traces |
 | `restic-cache/` | restic cache directory |
@@ -124,6 +124,10 @@ The Go app deliberately keeps the previous app's data paths:
 The first launch migrates plaintext passwords into the credential store when
 possible and rewrites `rest:` URLs without embedded credentials. If the store
 is unavailable, values stay in `config.json` and the Settings page says so.
+`config.pre-go.json` is kept with mode `0600` for rollback; because it is the
+pre-migration copy it may still contain plaintext passwords. The app warns
+about it in Settings, where **Delete old config backup** removes it after you
+have verified that sources, jobs, and backups work.
 
 Repository backends are inferred from `Location`:
 
@@ -155,6 +159,13 @@ Authentication still comes from the user's own `~/.ssh` (keys or agent), and a
 custom `RESTIC_SFTP_COMMAND` is left untouched: restic rejects `sftp.args`
 together with `sftp.command`, so the options above only apply to the default
 `ssh` command.
+
+This host-key behavior is a deliberate tradeoff for headless scheduled runs on
+personal machines, not a recommendation for untrusted networks. For stricter
+verification, enable **Verify SSH host keys for sftp: sources** in Settings: it
+keeps `BatchMode=yes` and the timeouts, but uses `StrictHostKeyChecking=yes`
+and the normal `known_hosts` files, so an unknown host fails the run instead of
+prompting.
 
 ## Remote backend
 
@@ -247,3 +258,9 @@ migration.
   `config.json` remains plaintext and is created with mode `0600`.
 - rest-server basic auth is the gate for the tunnel. Use a long random password
   and keep `.htpasswd` backed up with the repository.
+- `config.pre-go.json` preserves the original C# config (including any
+  plaintext passwords it had) at mode `0600` for rollback; delete it from
+  Settings once migration is confirmed.
+- `sftp:` host keys are accepted without verification by default for headless
+  runs; enable strict `known_hosts` verification in Settings when you can
+  manage that file.

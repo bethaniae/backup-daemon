@@ -338,6 +338,12 @@ func (p *SourcesPage) SaveRepo() {
 		e.Status.Set("Source location is not a valid restic location.")
 		return
 	}
+	if restic.HasEmbeddedCredentials(loc) {
+		if _, err := restic.ParseRESTCredentials(loc); err != nil {
+			e.Status.Set("Source location has invalid embedded credentials: " + err.Error())
+			return
+		}
+	}
 	cfg := p.svc.Config()
 	typedPassword := e.Password.Get()
 	if typedPassword == "" && cfg.FindRepository(e.ID) == nil {

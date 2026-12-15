@@ -26,6 +26,7 @@ type Service struct {
 	mu         sync.RWMutex
 	binaryName string
 	cacheDir   string
+	strictSFTP bool
 }
 
 // BackupJob is the job-specific part of a backup.
@@ -74,6 +75,21 @@ func (s *Service) cacheDirValue() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.cacheDir
+}
+
+// SetStrictSFTPHostKeys makes sftp: connections verify hosts against the
+// user's known_hosts files. It remains non-interactive (BatchMode=yes), so a
+// scheduled run fails instead of prompting when a host key is unknown.
+func (s *Service) SetStrictSFTPHostKeys(strict bool) {
+	s.mu.Lock()
+	s.strictSFTP = strict
+	s.mu.Unlock()
+}
+
+func (s *Service) strictSFTPHostKeys() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.strictSFTP
 }
 
 func (s *Service) parentEnv() []string {
@@ -555,14 +571,37 @@ var sftpSSHOptions = strings.Join([]string{
 	"-oServerAliveCountMax=3",  // instead of stalling mid-transfer
 }, " ")
 
+// strictSFTPSSHOptions keeps the headless-safe BatchMode/timeouts but lets ssh
+// verify host keys against the user's known_hosts instead of disabling the
+// check.
+var strictSFTPSSHOptions = strings.Join([]string{
+	"-oBatchMode=yes",
+	"-oStrictHostKeyChecking=yes",
+	"-oLogLevel=ERROR",
+	"-oConnectTimeout=10",
+	"-oConnectionAttempts=1",
+	"-oServerAliveInterval=30",
+	"-oServerAliveCountMax=3",
+}, " ")
+
 // buildCmdArgs returns the environment and global flags for a repository.
 // Passwords never appear in argv.
 func buildCmdArgs(repo Repository, cacheDir string, parent []string) (env, global []string) {
+	return buildCmdArgsWithSFTP(repo, cacheDir, parent, false)
+}
+
+func buildCmdArgsWithSFTP(repo Repository, cacheDir string, parent []string, strictSFTP bool) (env, global []string) {
 	creds, err := ParseRESTCredentials(repo.Location)
 	if err != nil {
 		// Not a rest: location, or one without embedded credentials: pass it
-		// through untouched.
-		creds = Credentials{RepoUrl: repo.Location}
+		// through untouched. A malformed rest URL that still carries embedded
+		// credentials is redacted so its password never reaches restic or an
+		// error message.
+		location := repo.Location
+		if hasPrefixFold(location, "rest:") && HasEmbeddedCredentials(location) {
+			location = redactUserInfo(location)
+		}
+		creds = Credentials{RepoUrl: location}
 	}
 	env = append([]string(nil), parent...)
 	env = setEnv(env, "RESTIC_REPOSITORY", creds.RepoUrl)
@@ -599,7 +638,11 @@ func buildCmdArgs(repo Repository, cacheDir string, parent []string) (env, globa
 		// restic rejects sftp.args together with sftp.command, so leave a
 		// user-supplied RESTIC_SFTP_COMMAND alone.
 		if envValue(env, "RESTIC_SFTP_COMMAND") == "" {
-			global = append(global, "-o", "sftp.args="+sftpSSHOptions)
+			options := sftpSSHOptions
+			if strictSFTP {
+				options = strictSFTPSSHOptions
+			}
+			global = append(global, "-o", "sftp.args="+options)
 		}
 	}
 	return env, global
@@ -627,7 +670,7 @@ func setEnv(env []string, key, value string) []string {
 }
 
 func (s *Service) command(ctx context.Context, repo Repository, args ...string) (*exec.Cmd, []string) {
-	env, global := buildCmdArgs(repo, s.cacheDirValue(), s.parentEnv())
+	env, global := buildCmdArgsWithSFTP(repo, s.cacheDirValue(), s.parentEnv(), s.strictSFTPHostKeys())
 	all := make([]string, 0, len(global)+len(args))
 	all = append(all, global...)
 	all = append(all, args...)
